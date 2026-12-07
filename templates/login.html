@@ -1,32 +1,49 @@
 {% extends "base.html" %}
 {% block title %}Connexion{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/login.css') }}?v=1">
+{% endblock %}
 
 {% block content %}
-<div class="auth-page">
+<div class="auth-page login-page">
     <div class="auth-shell">
-        <div class="auth-brand">
-            <img src="{{ url_for('static', filename='img/logo.png') }}" alt="Imagine Events Tunisia">
-            <h2>Imagine <span>Events</span> Tunisia</h2>
-            <p>Le dépôt, les événements et le transport réunis en un seul outil — pour préparer chaque événement sans rien oublier.</p>
-            <ul>
-                <li><span class="ui-icon" aria-hidden="true">inventory_2</span> <span>Catalogue, kits et inventaire en temps réel</span></li>
-                <li><span class="ui-icon" aria-hidden="true">event</span> <span>Parcours événement en 5 étapes guidées</span></li>
-                <li><span class="ui-icon" aria-hidden="true">local_shipping</span> <span>Transport, chauffeur et clôture intégrés</span></li>
+        <section class="auth-brand" aria-label="Imagine Events Tunisia">
+            <div class="login-brand-top">
+                <div class="login-logo-frame">
+                    <img src="{{ url_for('static', filename='img/logo.png') }}" alt="Imagine Events Tunisia">
+                </div>
+                <span class="login-brand-tag">GESTION DU DÉPÔT</span>
+            </div>
+
+            <div class="login-brand-copy">
+                <p class="login-eyebrow">Imagine Events Tunisia</p>
+                <h2>Tout votre dépôt.<br><span>Au même endroit.</span></h2>
+                <p class="login-intro">Préparez vos événements sereinement : le matériel, les équipes et les opérations restent parfaitement organisés.</p>
+            </div>
+
+            <ul class="login-benefits">
+                <li><span class="login-benefit-icon"><span class="ui-icon" aria-hidden="true">inventory_2</span></span><span>Inventaire en temps réel</span></li>
+                <li><span class="login-benefit-icon"><span class="ui-icon" aria-hidden="true">event_available</span></span><span>Événements bien préparés</span></li>
+                <li><span class="login-benefit-icon"><span class="ui-icon" aria-hidden="true">local_shipping</span></span><span>Transport coordonné</span></li>
             </ul>
-        </div>
-        <div class="auth-card">
+            <span class="login-brand-foot">L’organisation qui fait la différence.</span>
+        </section>
+
+        <section class="auth-card" aria-labelledby="login-title">
+            <div class="login-form-mark"><span class="ui-icon" aria-hidden="true">waving_hand</span></div>
             <div class="auth-header">
-                <h1>Bon retour</h1>
-                <p class="auth-subtitle">Connectez-vous à Imagine Inventory</p>
+                <p class="login-form-kicker">Votre espace de travail</p>
+                <h1 id="login-title">Ravi de vous revoir</h1>
+                <p class="auth-subtitle">Connectez-vous pour retrouver votre activité.</p>
             </div>
 
             <form method="POST" class="auth-form">
                 <div class="form-group">
-                    <label for="email">Email</label>
+                    <label for="email">Adresse e-mail</label>
                     <div class="input-wrapper">
                         <span class="input-icon"><span class="ui-icon" aria-hidden="true">mail</span></span>
                         <input type="email" id="email" name="email" required
-                               placeholder="vous@i-maginevents.com" autocomplete="email">
+                               placeholder="vous@imagine-events.com" autocomplete="email">
                     </div>
                 </div>
 
@@ -35,11 +52,14 @@
                     <div class="input-wrapper">
                         <span class="input-icon"><span class="ui-icon" aria-hidden="true">lock</span></span>
                         <input type="password" id="password" name="password" required
-                               placeholder="••••••••" autocomplete="current-password">
+                               placeholder="Saisissez votre mot de passe" autocomplete="current-password">
                         <button type="button" class="toggle-pw" onclick="
                             const p = document.getElementById('password');
-                            p.type = p.type === 'password' ? 'text' : 'password';
-                        " aria-label="Afficher / masquer le mot de passe"><span class="ui-icon" aria-hidden="true">visibility</span></button>
+                            const showing = p.type === 'password';
+                            p.type = showing ? 'text' : 'password';
+                            this.setAttribute('aria-label', showing ? 'Masquer le mot de passe' : 'Afficher le mot de passe');
+                            this.querySelector('.ui-icon').textContent = showing ? 'visibility_off' : 'visibility';
+                        " aria-label="Afficher le mot de passe"><span class="ui-icon" aria-hidden="true">visibility</span></button>
                     </div>
                 </div>
 
@@ -47,13 +67,13 @@
                     <label class="checkbox-label">
                         <input type="checkbox" name="remember">
                         <span class="checkmark"></span>
-                        Se souvenir de moi
+                        <span>Se souvenir de moi</span>
                     </label>
                 </div>
 
-                <button type="submit" class="btn btn-primary btn-full">
-                    Se connecter
-                    <span class="btn-arrow">→</span>
+                <button type="submit" class="btn btn-primary btn-full login-submit">
+                    <span>Se connecter</span>
+                    <span class="login-submit-icon"><span class="ui-icon" aria-hidden="true">arrow_forward</span></span>
                 </button>
             </form>
 
@@ -63,9 +83,10 @@
             </div>
 
             <div class="auth-badge">
-                <span><span class="ui-icon" aria-hidden="true">flag</span> Imagine Events Tunisia</span>
+                <span class="login-secure-icon"><span class="ui-icon" aria-hidden="true">verified_user</span></span>
+                Connexion sécurisée
             </div>
-        </div>
+        </section>
     </div>
 </div>
 {% endblock %}
