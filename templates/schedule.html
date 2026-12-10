@@ -317,7 +317,11 @@ Object.keys(BY_DATE).forEach(function(k){ BY_DATE[k].sort(function(a,b){ return 
 var _t = TODAY_STR.split('-');
 var view = { y: parseInt(_t[0],10), m: parseInt(_t[1],10) - 1 };
 
-function esc(s){ var d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
+function esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+        return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+}
 function statusLabel(s){ return {upcoming:'À venir', ongoing:'En cours', completed:'Terminé', cancelled:'Annulé'}[s] || s; }
 function badgeCls(s){ return s === 'upcoming' ? 's-active' : (s === 'ongoing' ? 's-late' : 's-ok'); }
 
