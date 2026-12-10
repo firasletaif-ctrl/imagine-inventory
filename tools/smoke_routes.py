@@ -13,19 +13,33 @@ out = None
 if '-o' in sys.argv:
     out = sys.argv[sys.argv.index('-o') + 1]
 os.chdir(proj); sys.path.insert(0, proj)
+if not os.environ.get('SECRET_KEY', '').strip():
+    os.environ['SECRET_KEY'] = 'smoke-test-only-secret-key'
+os.environ.setdefault('COOKIE_SECURE', '0')
+import re
 import app as m
+
+def login_with_csrf(client, email, password):
+    page = client.get('/login')
+    match = re.search(rb'<meta name="csrf-token" content="([^"]+)"', page.data)
+    if not match:
+        raise RuntimeError('Jeton CSRF introuvable sur /login')
+    return client.post('/login', data={
+        'email': email, 'password': password,
+        'csrf_token': match.group(1).decode('utf-8')
+    }, follow_redirects=False)
 
 c = m.app.test_client()
 c.get('/')
-login = c.post('/login', data={'email': 'admin@imagine-events.com', 'password': 'admin123'},
-               follow_redirects=False)
+login = login_with_csrf(c, 'admin@imagine-events.com', 'admin123')
 
 results, skipped = [], []
 for rule in sorted(m.app.url_map.iter_rules(), key=lambda x: str(x)):
     if 'GET' not in rule.methods or rule.arguments:
         continue
     url = str(rule)
-    if url.startswith(('/static', '/uploads')) or url == '/logout':
+    if url.startswith(('/static', '/uploads')) or url in ('/logout', '/calendar.ics', '/cron/daily'):
+        # These routes require a signed query-string key, not an ordinary login.
         skipped.append(url); continue
     try:
         resp = c.get(url, follow_redirects=False)
@@ -44,3 +58,5 @@ if out:
     json.dump({'login': login.status_code, 'results': results, 'skipped': skipped},
               open(out, 'w'), indent=1, ensure_ascii=False)
     print('resultat ecrit dans', out)
+
+sys.exit(1 if bad else 0)

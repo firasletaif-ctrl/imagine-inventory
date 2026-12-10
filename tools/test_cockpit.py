@@ -6,6 +6,10 @@ warnings.filterwarnings('ignore')
 
 proj = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.getcwd()
 os.chdir(proj); sys.path.insert(0, proj)
+if not os.environ.get('SECRET_KEY', '').strip():
+    os.environ['SECRET_KEY'] = 'cockpit-test-only-secret-key'
+os.environ.setdefault('COOKIE_SECURE', '0')
+import re
 import app as m
 m.app.config['PROPAGATE_EXCEPTIONS'] = True
 
@@ -18,8 +22,18 @@ def check(name, cond, info=''):
 with m.app.app_context():
     m.CockpitState.query.delete(); m.db.session.commit()
 
-admin = m.app.test_client(); admin.post('/login', data={'email': 'admin@imagine-events.com', 'password': 'admin123'})
-staff = m.app.test_client(); staff.post('/login', data={'email': 'staff@imagine-events.com', 'password': 'staff123'})
+def login_with_csrf(client, email, password):
+    page = client.get('/login')
+    match = re.search(rb'<meta name="csrf-token" content="([^"]+)"', page.data)
+    if not match:
+        raise RuntimeError('Jeton CSRF introuvable sur /login')
+    return client.post('/login', data={
+        'email': email, 'password': password,
+        'csrf_token': match.group(1).decode('utf-8')
+    })
+
+admin = m.app.test_client(); login_with_csrf(admin, 'admin@imagine-events.com', 'admin123')
+staff = m.app.test_client(); login_with_csrf(staff, 'staff@imagine-events.com', 'staff123')
 anon  = m.app.test_client()
 
 r = admin.get('/cockpit'); h = r.get_data(as_text=True)

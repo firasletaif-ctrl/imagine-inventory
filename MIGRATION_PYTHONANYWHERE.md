@@ -57,24 +57,28 @@ pip install -r requirements.txt
 
 1. Onglet **Files** → trouvez et ouvrez le fichier **`imagineinventory_wsgi.py`**
    (il a été créé à l'étape 3)
-2. **Au tout début du fichier** (avant `import sys`), collez ces lignes
-   (en mettant VOTRE clé Groq) :
+2. Générez une clé secrète unique avec `openssl rand -hex 32` dans une
+   console locale, puis copiez le résultat.
+3. **Au tout début du fichier** (avant `import sys`), collez ces lignes
+   (en remplaçant les valeurs d'exemple par vos propres valeurs) :
 
 ```python
 import os
-os.environ['SECRET_KEY'] = 'imagine-2026-imagineinventory-tres-secret-xyz789'
+os.environ['SECRET_KEY'] = 'COLLER_ICI_LE_RESULTAT_DE_openssl_rand_-hex_32'
 os.environ['GROQ_API_KEY'] = 'votre_cle_groq_ici'
 os.environ['VAPID_SUB'] = 'info@i-maginevents.com'
 os.environ['SITE_URL'] = 'https://imagineinventory.pythonanywhere.com'
 # Pas de DATABASE_URL : l'app utilise sa base SQLite (fichier, gratuit)
 ```
 
-3. Enregistrez, puis onglet **Web** → **Reload**
-4. Le site doit toujours charger.
+4. Enregistrez, puis onglet **Web** → **Reload**
+5. Le site doit toujours charger.
 
 ## Étape 5 — Restaurer TON site (20 min)
 
-1. Connectez-vous : `admin@imagine-events.com / admin123`
+1. Connectez-vous avec `admin@imagine-events.com` et le mot de passe administrateur
+   défini lors de l'initialisation. Utilisez un mot de passe unique et ne conservez
+   jamais un mot de passe temporaire.
 2. **Uploader le ZIP** : onglet **Files** → upload de
    `imagine_backup_AAAAMMJJ.zip` (il arrive à la racine de Files), puis dans
    l'onglet **Bash** (déjà à la racine `/home/imagineinventory`) :

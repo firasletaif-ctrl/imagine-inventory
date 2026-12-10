@@ -99,7 +99,7 @@
   <table style="width:100%;border-collapse:collapse">
     <tr style="background:#F1F5F9"><td style="padding:.5rem;font-weight:700">Clé</td><td style="padding:.5rem;font-weight:700">Valeur</td></tr>
     <tr><td style="padding:.5rem"><span class="highlight">DATABASE_URL</span></td><td style="padding:.5rem">← Collez l'URL PostgreSQL de l'étape 2</td></tr>
-    <tr><td style="padding:.5rem"><span class="highlight">SECRET_KEY</span></td><td style="padding:.5rem"><span class="highlight">imagine2026!MonSecretTunisie</span></td></tr>
+    <tr><td style="padding:.5rem"><span class="highlight">SECRET_KEY</span></td><td style="padding:.5rem">Générez une valeur avec <code>openssl rand -hex 32</code>, puis collez-la ici</td></tr>
   </table>
 </div>
 
@@ -122,10 +122,10 @@
   <p>Allez sur votre URL et connectez-vous :</p>
   <table style="width:100%;border-collapse:collapse">
     <tr style="background:#F1F5F9"><td style="padding:.5rem;font-weight:700">Rôle</td><td style="padding:.5rem;font-weight:700">Email</td><td style="padding:.5rem;font-weight:700">Mot de passe</td></tr>
-    <tr><td style="padding:.5rem"><span class="badge badge-red">Admin</span></td><td style="padding:.5rem"><span class="highlight">admin@imagine-events.com</span></td><td style="padding:.5rem"><span class="highlight">admin123</span></td></tr>
-    <tr><td style="padding:.5rem"><span class="badge badge-blue">Staff</span></td><td style="padding:.5rem"><span class="highlight">staff@imagine-events.com</span></td><td style="padding:.5rem"><span class="highlight">staff123</span></td></tr>
+    <tr><td style="padding:.5rem"><span class="badge badge-red">Admin</span></td><td style="padding:.5rem"><span class="highlight">admin@imagine-events.com</span></td><td style="padding:.5rem">Mot de passe initial temporaire : <code>admin123</code></td></tr>
+    <tr><td style="padding:.5rem"><span class="badge badge-blue">Staff</span></td><td style="padding:.5rem"><span class="highlight">staff@imagine-events.com</span></td><td style="padding:.5rem">Mot de passe initial temporaire : <code>staff123</code></td></tr>
   </table>
-  <div class="warn">⚠️ <strong>Changez ces mots de passe</strong> dès la première connexion !</div>
+  <div class="warn">⚠️ Ces mots de passe ne sont que les valeurs initiales créées sur une base neuve : <strong>remplacez-les immédiatement par des mots de passe uniques et ne les conservez jamais.</strong></div>
 </div>
 
 <!-- ═══════════════════════════════════════════════════════ -->
@@ -166,14 +166,16 @@ pip install gunicorn psycopg2-binary</div>
 
 <div class="step">
   <span class="step-num">5</span><h3>Créer le fichier d'environnement</h3>
+  <p>Générez une clé avec <code>openssl rand -hex 32</code>, puis remplacez la valeur d'exemple ci-dessous par le résultat.</p>
   <div class="code">cat > /var/www/imagine-inventory/.env << 'EOF'<br>
 DATABASE_URL=postgresql://imagine_user:VotreMotDePasseFort@localhost:5432/imagine_inventory<br>
-SECRET_KEY=VotreCleSecreteTresLongue<br>
+SECRET_KEY=COLLER_ICI_LE_RESULTAT_DE_openssl_rand_-hex_32<br>
 EOF</div>
 </div>
 
 <div class="step">
   <span class="step-num">6</span><h3>Configurer Supervisor (pour que l'app tourne en continu)</h3>
+  <p>Générez une clé avec <code>openssl rand -hex 32</code> et remplacez la valeur d'exemple par ce résultat.</p>
   <div class="code">cat > /etc/supervisor/conf.d/imagine.conf << 'EOF'<br>
 [program:imagine]<br>
 command=/var/www/imagine-inventory/venv/bin/gunicorn app:app --bind 127.0.0.1:8000 --workers 3<br>
@@ -181,7 +183,7 @@ directory=/var/www/imagine-inventory<br>
 user=www-data<br>
 autostart=true<br>
 autorestart=true<br>
-environment=DATABASE_URL="postgresql://imagine_user:VotreMotDePasseFort@localhost:5432/imagine_inventory",SECRET_KEY="VotreCleSecrete"<br>
+environment=DATABASE_URL="postgresql://imagine_user:VotreMotDePasseFort@localhost:5432/imagine_inventory",SECRET_KEY="COLLER_ICI_LE_RESULTAT_DE_openssl_rand_-hex_32"<br>
 EOF<br>
 <br>
 supervisorctl reread<br>
