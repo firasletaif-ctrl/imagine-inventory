@@ -278,23 +278,20 @@
   <aside>
     <div class="brand">
       <div class="mark">I</div>
-      <div><b>Imagine</b><span>Cockpit commercial</span></div>
+      <div><b>Imagine</b><span>Suivi commercial</span></div>
     </div>
     <nav id="nav">
-      <div class="navlabel">Pilotage</div>
-      <a href="#cockpit" data-route="cockpit"><span class="ico">◎</span>Cockpit</a>
-      <a href="#pipeline" data-route="pipeline"><span class="ico">▤</span>Pipeline leads</a>
-      <div class="navlabel" style="padding-top:14px">Commercial</div>
+      <div class="navlabel">Mon activité</div>
+      <a href="#cockpit" data-route="cockpit"><span class="ico">⌂</span>Accueil</a>
+      <a href="#pipeline" data-route="pipeline"><span class="ico">▤</span>Prospects</a>
+      <div class="navlabel" style="padding-top:14px">Documents</div>
       <a href="#devis" data-route="devis"><span class="ico">∑</span>Devis & marges</a>
       <a href="#proposition" data-route="proposition"><span class="ico">✎</span>Proposition</a>
-      <div class="navlabel" style="padding-top:14px">Croissance</div>
-      <a href="#acquisition" data-route="acquisition"><span class="ico">↗</span>Acquisition</a>
-      <a href="#plan" data-route="plan"><span class="ico">◈</span>Plan 90 jours</a>
     </nav>
     <div class="sidebar-foot">
       <button class="ghostbtn" data-action="export">↓ Sauvegarder (JSON)</button>
       <button class="ghostbtn" data-action="import">↑ Restaurer</button>
-      <button class="ghostbtn" data-action="exportCsv">↓ Leads (CSV)</button>
+      <button class="ghostbtn" data-action="exportCsv">↓ Prospects (CSV)</button>
       <div class="tiny" id="storeinfo"></div>
     </div>
   </aside>
@@ -359,25 +356,34 @@ let _remoteTimer = null;
 
 /* ---------- modèle ---------- */
 const STAGES = [
-  {id:'nouveau',     label:'Nouveau',            prob:0.10},
-  {id:'qualifie',    label:'Qualifié',           prob:0.30},
-  {id:'proposition', label:'Proposition',        prob:0.50},
-  {id:'nego',        label:'Négociation',        prob:0.70},
-  {id:'signe',       label:'Signé',              prob:1.00},
+  {id:'nouveau',     label:'Nouveau contact',    prob:0.10},
+  {id:'qualifie',    label:'Besoin confirmé',   prob:0.30},
+  {id:'proposition', label:'Devis envoyé',      prob:0.50},
+  {id:'nego',        label:'En discussion',     prob:0.70},
+  {id:'signe',       label:'Gagné',              prob:1.00},
   {id:'perdu',       label:'Perdu',              prob:0.00}
 ];
 const stageOf = id => STAGES.find(s=>s.id===id) || STAGES[0];
 
-const SEED_LEADS = [
-  {id:uid(), societe:'Banque Zitouna', contact:'Mme Trabelsi', secteur:'Banque', evenement:'Séminaire annuel 300 pax', pax:300, valeur:78000, source:'Recommandation', stage:'nego', dateContact:todayISO(), next: 'Appeler pour arbitrer les 2 options de lieu', nextDate:todayISO(), notes:'Décideur = DG adjoint. Sensible au budget traiteur.'},
-  {id:uid(), societe:'Vermeg', contact:'M. Ben Ammar', secteur:'Tech', evenement:'Team building 120 pax', pax:120, valeur:34000, source:'LinkedIn', stage:'proposition', dateContact:todayISO(), next:'Relancer J+4 sur la proposition', nextDate:todayISO(), notes:'Devis envoyé lundi. Budget confirmé.'},
-  {id:uid(), societe:'Poulina Group', contact:'Mme Khelifi', secteur:'Industrie', evenement:'Lancement produit 200 pax', pax:200, valeur:52000, source:'Salon', stage:'qualifie', dateContact:todayISO(), next:'Envoyer la note de cadrage', nextDate:todayISO(), notes:'Veut un concept scénographié + influenceurs.'},
-  {id:uid(), societe:'Groupe HBK', contact:'M. Zouari', secteur:'Distribution', evenement:'Convention 450 pax', pax:450, valeur:96000, source:'Appel entrant', stage:'nouveau', dateContact:todayISO(), next:'Qualifier : date, budget, décideur', nextDate:todayISO(), notes:''},
-  {id:uid(), societe:'Délice Holding', contact:'Mme Ayari', secteur:'Agro', evenement:'Gala fournisseurs 250 pax', pax:250, valeur:61000, source:'Recommandation', stage:'signe', dateContact:todayISO(), next:'Lancer la production', nextDate:'', notes:'Signé. Acompte 40 % reçu.'}
-];
+// Retire uniquement les cinq anciennes fiches de démonstration, sans toucher aux données réelles.
+const OLD_DEMO_SIGNATURES = new Set([
+  'Banque Zitouna|Mme Trabelsi|Séminaire annuel 300 pax|78000',
+  'Vermeg|M. Ben Ammar|Team building 120 pax|34000',
+  'Poulina Group|Mme Khelifi|Lancement produit 200 pax|52000',
+  'Groupe HBK|M. Zouari|Convention 450 pax|96000',
+  'Délice Holding|Mme Ayari|Gala fournisseurs 250 pax|61000'
+]);
+function removeOldDemoLeads(leads){
+  return (Array.isArray(leads) ? leads : []).filter(l =>
+    !OLD_DEMO_SIGNATURES.has([l.societe, l.contact, l.evenement, Number(l.valeur)||0].join('|'))
+  );
+}
+const cachedLeads = store.get('leads', []);
+const cleanCachedLeads = removeOldDemoLeads(cachedLeads);
+if(cleanCachedLeads.length !== cachedLeads.length) store.set('leads', cleanCachedLeads);
 
 const state = {
-  leads: store.get('leads', SEED_LEADS),
+  leads: cleanCachedLeads,
   devis: store.get('devis', []),
   proposal: store.get('proposal', {client:'', secteur:'', objectif:'', event:'', date:'', lieu:'', pax:'', budget:'', concept:'', options:''}),
   content: store.get('content', []),
@@ -430,53 +436,37 @@ function stageBadge(stage){
    ========================================================= */
 function viewCockpit(){
   const k = kpis();
-  const late = k.late.slice().sort((a,b)=>daysFromToday(b.nextDate)-daysFromToday(a.nextDate));
-  const todo = [...late, ...k.today];
-  const perStage = STAGES.map(s => ({s, n: state.leads.filter(l=>l.stage===s.id).length, v: state.leads.filter(l=>l.stage===s.id).reduce((a,l)=>a+Number(l.valeur||0),0)}));
-  const maxV = Math.max(1, ...perStage.map(p=>p.v));
-  const sources = {};
-  state.leads.forEach(l=>{ sources[l.source||'Non renseigné'] = (sources[l.source||'Non renseigné']||0)+1; });
-
+  const todo = [...k.late, ...k.today].sort((a,b)=>String(a.nextDate||'').localeCompare(String(b.nextDate||'')));
   const rowsTodo = todo.length ? todo.map(l=>{
     const d = daysFromToday(l.nextDate);
-    const cls = d>0 ? 'late' : '';
-    const badge = d>0 ? `<span class="badge late">+${d} j</span>` : `<span class="badge soon">aujourd'hui</span>`;
-    return `<div class="item"><div class="dot ${cls}"></div><div class="txt">
+    const badge = d>0 ? `<span class="badge late">En retard de ${d} j</span>` : `<span class="badge soon">Aujourd'hui</span>`;
+    return `<div class="item"><div class="dot ${d>0?'late':''}"></div><div class="txt">
       <div class="t1">${esc(l.next || 'Action à définir')}</div>
-      <div class="t2">${esc(l.societe)} · ${esc(l.evenement||'—')} · ${money(l.valeur)}</div>
+      <div class="t2">${esc(l.societe)}${l.evenement?' · '+esc(l.evenement):''}</div>
     </div>${badge}<button class="btn mini" data-action="edit-lead" data-id="${l.id}">Ouvrir</button></div>`;
-  }).join('') : `<div class="empty">Aucune relance en attente. C'est le moment de prospecter de nouveaux comptes.</div>`;
-
-  return pageHead('Vue d\'ensemble', 'Cockpit acquisition',
-    'Le seul écran à ouvrir le matin : qui relancer, combien vaut le pipeline, où vous perdez des affaires.',
-    `<button class="btn primary" data-action="new-lead">+ Nouveau lead</button>`) +
+  }).join('') : `<div class="empty">Rien à relancer aujourd'hui. Ajoutez une prochaine action à vos prospects pour les retrouver ici.</div>`;
+  const firstSteps = k.total === 0 ? `
+    <div class="card" style="margin-bottom:16px">
+      <div class="cardhead"><h3>Commencez ici</h3></div>
+      <div class="small body-text">
+        <p><b>1. Ajoutez un prospect</b> : une entreprise ou une personne intéressée par un événement.</p>
+        <p><b>2. Notez la prochaine action et sa date</b> : choisissez ce qu'il faut faire et quand le faire.</p>
+        <p><b>3. Mettez à jour son étape</b> au fur et à mesure. Vos relances s'afficheront sur cet accueil.</p>
+        <button class="btn primary" data-action="new-lead">+ Ajouter mon premier prospect</button>
+      </div>
+    </div>` : '';
+  return pageHead('Accueil', 'Suivi commercial',
+    'Un aperçu simple de vos prospects et des prochaines relances.',
+    `<button class="btn primary" data-action="new-lead">+ Ajouter un prospect</button>`) +
   `<div class="grid kpis">
-    <div class="card kpi"><div class="lab">Leads actifs</div><div class="val">${k.actives.length}</div><div class="sub">${k.total} au total dans le pipeline</div></div>
-    <div class="card kpi accent"><div class="lab">Pipeline pondéré</div><div class="val">${money(k.weighted)}</div><div class="sub">pondéré par la probabilité d'étape</div></div>
-    <div class="card kpi"><div class="lab">CA signé</div><div class="val">${money(k.caSigne)}</div><div class="sub">${k.signed.length} affaire(s) gagnée(s)</div></div>
-    <div class="card kpi"><div class="lab">Taux de conversion</div><div class="val">${pct(k.closeRate)}</div><div class="sub">signés / (signés + perdus)</div></div>
-    <div class="card kpi"><div class="lab">Relances en retard</div><div class="val ${k.late.length?'t-bad':'t-ok'}">${k.late.length}</div><div class="sub">le vrai tueur de conversion</div></div>
+    <div class="card kpi"><div class="lab">Prospects en cours</div><div class="val">${k.actives.length}</div><div class="sub">À suivre</div></div>
+    <div class="card kpi ${todo.length?'accent':''}"><div class="lab">Relances à faire</div><div class="val ${k.late.length?'t-bad':''}">${todo.length}</div><div class="sub">Aujourd'hui ou en retard</div></div>
+    <div class="card kpi"><div class="lab">Événements gagnés</div><div class="val">${k.signed.length}</div><div class="sub">Total confirmé</div></div>
   </div>
-  <div class="cols">
-    <div class="card">
-      <div class="cardhead"><h3>À faire aujourd'hui</h3><span class="hint">${todo.length} action(s)</span></div>
-      <div class="rowlist">${rowsTodo}</div>
-    </div>
-    <div>
-      <div class="card" style="margin-bottom:16px">
-        <div class="cardhead"><h3>Valeur par étape</h3></div>
-        ${perStage.map(p=>`<div style="margin-bottom:10px">
-          <div class="barline"><span>${p.s.label} <span class="muted">· ${p.n}</span></span><span>${money(p.v)}</span></div>
-          <div class="bar ${p.s.id==='signe'?'ok':p.s.id==='perdu'?'dead':''}"><i style="width:${Math.max(2,(p.v/maxV)*100)}%"></i></div>
-        </div>`).join('')}
-      </div>
-      <div class="card">
-        <div class="cardhead"><h3>Sources de leads</h3></div>
-        ${Object.keys(sources).length ? Object.entries(sources).sort((a,b)=>b[1]-a[1]).map(([s,n])=>`<div class="item" style="padding:8px 0"><div class="txt"><div class="t1" style="font-size:12.5px">${esc(s)}</div></div><span class="badge">${n}</span></div>`).join('') : '<div class="empty">—</div>'}
-        <div class="sep"></div>
-        <div class="small muted">Leçon : si 80 % de vos leads viennent de la recommandation, votre acquisition dépend de la chance. Fixez-vous <b class="t-accent">2 sources actives</b> en plus des recommandations.</div>
-      </div>
-    </div>
+  ${firstSteps}
+  <div class="card">
+    <div class="cardhead"><h3>Mes prochaines relances</h3><button class="btn mini" data-action="go-prospects">Voir mes prospects</button></div>
+    <div class="rowlist">${rowsTodo}</div>
   </div>`;
 }
 
@@ -505,19 +495,19 @@ function viewPipeline(){
     </div>`;
   }).join('');
 
-  return pageHead('Commercial', 'Pipeline de leads',
-    'Faites avancer chaque carte à droite : nouveau → qualifié → proposition → négociation → signé. La valeur pondérée du cockpit se met à jour toute seule.',
-    `<input id="search" placeholder="Rechercher une société…" style="width:200px">
-     <button class="btn primary" data-action="new-lead">+ Nouveau lead</button>`)
+  return pageHead('Prospects', 'Vos prospects',
+    'Chaque colonne indique où en est la discussion. Déplacez une fiche quand la situation change.',
+    `<input id="search" placeholder="Rechercher un prospect" style="width:200px">
+     <button class="btn primary" data-action="new-lead">+ Ajouter un prospect</button>`)
   + `<div class="kanban" id="kanban">${cols}</div>
      <div class="card" style="margin-top:18px">
-       <div class="cardhead"><h3>Lecture du pipeline</h3><span class="hint">règles simples</span></div>
+       <div class="cardhead"><h3>Que signifient les colonnes ?</h3></div>
        <div class="small body-text">
-         • <b>Nouveau</b> : contact identifié, rien de qualifié. Objectif : sortir la carte en 48 h.<br>
-         • <b>Qualifié</b> : date, budget, décideur connus. Sans les 3, ce n'est pas un lead.<br>
-         • <b>Proposition</b> : devis envoyé. Relance obligatoire à J+3 <i>et</i> J+8.<br>
-         • <b>Négociation</b> : objection identifiée. Une remise se paie toujours par un retrait de prestation.<br>
-         • Un lead sans <b>prochaine action datée</b> est un lead mort qui s'ignore.
+         <b>Nouveau contact</b> : vous venez d'identifier un prospect.<br>
+         <b>Besoin confirmé</b> : vous connaissez son besoin, sa date et son budget.<br>
+         <b>Devis envoyé</b> : le devis a été transmis au prospect.<br>
+         <b>En discussion</b> : vous échangez sur le devis ou les détails.<br>
+         <b>Gagné</b> : l'événement est confirmé. <b>Perdu</b> : il n'aura pas lieu avec vous.
        </div>
      </div>`;
 }
@@ -566,7 +556,7 @@ function viewDevis(){
         <td class="num muted">${fmt(t.cost)}</td><td class="num">${fmt(t.ttc)}</td>
         <td class="num ${t.margePct<0.25?'t-bad':t.margePct<0.35?'t-warn':'t-ok'}">${pct(t.margePct)}</td>
         <td class="num"><button class="btn mini" data-action="open-devis" data-id="${d.id}">Ouvrir</button></td></tr>`;}).join('')}
-      </tbody></table>` : `<div class="empty">Aucun devis. Créez le premier : 8 lignes types sont pré-remplies avec des coefficients de référence.</div>`}
+      </tbody></table>` : `<div class="empty">Aucun devis enregistré. Cliquez sur « Nouveau devis », puis ajoutez les postes dont vous avez besoin.</div>`}
     </div>
     <div class="card" style="margin-top:16px">
       <div class="cardhead"><h3>Coefficients de référence</h3><span class="hint">à ajuster selon votre marché</span></div>
@@ -590,10 +580,10 @@ function viewDevisEditor(id){
      <button class="btn primary" data-action="save-devis">Enregistrer</button>`)
   + `<div class="card">
       <div class="formgrid">
-        <div class="field"><label>Client</label><input data-dfield="client" value="${esc(draft.client)}" placeholder="Banque Zitouna"></div>
-        <div class="field"><label>Événement</label><input data-dfield="event" value="${esc(draft.event)}" placeholder="Séminaire annuel 300 pax"></div>
+        <div class="field"><label>Client</label><input data-dfield="client" value="${esc(draft.client)}" placeholder="Nom du client"></div>
+        <div class="field"><label>Événement</label><input data-dfield="event" value="${esc(draft.event)}" placeholder="Nom ou type d’événement"></div>
         <div class="field"><label>Date de l'événement</label><input type="date" data-dfield="date" value="${esc(draft.date)}"></div>
-        <div class="field"><label>Nombre de participants</label><input type="number" data-dfield="pax" value="${esc(draft.pax)}" placeholder="300"></div>
+        <div class="field"><label>Nombre de participants</label><input type="number" data-dfield="pax" value="${esc(draft.pax)}" placeholder="Nombre de participants"></div>
       </div>
       <div class="sep"></div>
       <div class="chips">
@@ -657,35 +647,39 @@ function refreshDevis(){
 /* ---------- proposition ---------- */
 function viewProposition(){
   const p = state.proposal;
-  const text = buildProposal(p);
-  return pageHead('Commercial', 'Générateur de proposition',
-    'Remplissez 9 champs, obtenez une proposition structurée prête à envoyer (ou à mettre en page dans votre template).',
-    `<button class="btn" data-action="copy-proposal">Copier le texte</button>
+  const text = proposalIsBlank(p) ? '' : buildProposal(p);
+  return pageHead('Documents', 'Préparer une proposition',
+    'Renseignez les informations du client et de l’événement. Le texte se construira automatiquement.',
+    text ? `<button class="btn" data-action="copy-proposal">Copier le texte</button>
      <button class="btn" data-action="print">Imprimer / PDF</button>
-     <button class="btn primary" data-action="mail-proposal">Envoyer par e-mail</button>`)
+     <button class="btn primary" data-action="mail-proposal">Envoyer par e-mail</button>` : '')
   + `<div class="cols">
       <div class="card">
         <div class="cardhead"><h3>Brief</h3><span class="hint">enregistré automatiquement</span></div>
         <div class="formgrid">
-          <div class="field"><label>Client</label><input data-pfield="client" value="${esc(p.client)}" placeholder="Banque Zitouna"></div>
-          <div class="field"><label>Secteur / interlocuteur</label><input data-pfield="secteur" value="${esc(p.secteur)}" placeholder="Direction marketing — Mme Trabelsi"></div>
-          <div class="field"><label>Événement</label><input data-pfield="event" value="${esc(p.event)}" placeholder="Séminaire annuel"></div>
+          <div class="field"><label>Client</label><input data-pfield="client" value="${esc(p.client)}" placeholder="Nom du client"></div>
+          <div class="field"><label>Secteur / interlocuteur</label><input data-pfield="secteur" value="${esc(p.secteur)}" placeholder="Nom du contact"></div>
+          <div class="field"><label>Événement</label><input data-pfield="event" value="${esc(p.event)}" placeholder="Type d’événement"></div>
           <div class="field"><label>Date</label><input type="date" data-pfield="date" value="${esc(p.date)}"></div>
-          <div class="field"><label>Lieu</label><input data-pfield="lieu" value="${esc(p.lieu)}" placeholder="Hôtel Laico, Tunis"></div>
-          <div class="field"><label>Participants</label><input type="number" data-pfield="pax" value="${esc(p.pax)}" placeholder="300"></div>
-          <div class="field full"><label>Budget indicatif (TND HT)</label><input type="number" data-pfield="budget" value="${esc(p.budget)}" placeholder="78000"></div>
-          <div class="field full"><label>Objectif du client</label><textarea rows="2" data-pfield="objectif" placeholder="Fédérer les équipes régionales et annoncer le plan 2027.">${esc(p.objectif)}</textarea></div>
-          <div class="field full"><label>Concept proposé</label><textarea rows="3" data-pfield="concept" placeholder="Un parcours en 3 temps autour de « Construire ensemble » : plénière scénographiée, ateliers, dîner gala.">${esc(p.concept)}</textarea></div>
-          <div class="field full"><label>Options / variantes</label><textarea rows="2" data-pfield="options" placeholder="Option A : soirée sur yacht. Option B : dîner dansant sur site.">${esc(p.options)}</textarea></div>
+          <div class="field"><label>Lieu</label><input data-pfield="lieu" value="${esc(p.lieu)}" placeholder="Ville ou lieu"></div>
+          <div class="field"><label>Participants</label><input type="number" data-pfield="pax" value="${esc(p.pax)}" placeholder="Nombre de participants"></div>
+          <div class="field full"><label>Budget indicatif (TND HT)</label><input type="number" data-pfield="budget" value="${esc(p.budget)}" placeholder="Montant en TND"></div>
+          <div class="field full"><label>Objectif du client</label><textarea rows="2" data-pfield="objectif" placeholder="Décrivez en une phrase ce que le client souhaite obtenir.">${esc(p.objectif)}</textarea></div>
+          <div class="field full"><label>Concept proposé</label><textarea rows="3" data-pfield="concept" placeholder="Décrivez les grandes lignes de l’événement proposé.">${esc(p.concept)}</textarea></div>
+          <div class="field full"><label>Options / variantes</label><textarea rows="2" data-pfield="options" placeholder="Ajoutez une autre option si nécessaire.">${esc(p.options)}</textarea></div>
         </div>
       </div>
       <div>
         <div class="card">
-          <div class="cardhead"><h3>Aperçu</h3><span class="hint">${text.split('\n').length} lignes</span></div>
-          <div class="proposal" id="proposalText">${esc(text)}</div>
+          <div class="cardhead"><h3>Aperçu</h3><span class="hint">${text ? text.split('\n').length+' lignes' : 'À compléter'}</span></div>
+          <div class="proposal" id="proposalText">${text ? esc(text) : 'Complétez les informations à gauche pour afficher la proposition.'}</div>
         </div>
       </div>
     </div>`;
+}
+function proposalIsBlank(p){
+  return ['client','secteur','objectif','event','date','lieu','pax','budget','concept','options']
+    .every(k => !String(p[k] || '').trim());
 }
 function buildProposal(p){
   const ag = state.profile;
@@ -749,178 +743,6 @@ ${ag.contact || ''}${ag.contact?' — ':''}${ag.agency || ''}${ag.tel?` · ${ag.
 (Penser à joindre : devis détaillé, 2 à 3 références visuelles, rétroplanning.)`;
 }
 
-/* ---------- acquisition ---------- */
-const CONTENT_PLAN = [
-  {w:1, day:'Lundi', format:'Post LinkedIn', angle:'Coulisses de production', hook:"3 heures avant l'ouverture des portes, voici ce qui se passe vraiment côté régie."},
-  {w:1, day:'Mercredi', format:'Carrousel', angle:'Méthode', hook:'Notre rétroplanning type pour un séminaire 200 pax, semaine par semaine.'},
-  {w:1, day:'Vendredi', format:'Post court', angle:'Prise de position', hook:"Un événement corporate raté ne coûte pas le budget. Il coûte la crédibilité du comité d'organisation."},
-  {w:2, day:'Lundi', format:'Étude de cas', angle:'Preuve', hook:'Comment nous avons fait tenir 450 personnes dans un espace prévu pour 300 — sans dégrader le confort.'},
-  {w:2, day:'Mercredi', format:'Vidéo 30 s', angle:'Preuve visuelle', hook:'Avant / après : la même salle, 6 heures plus tard.'},
-  {w:2, day:'Vendredi', format:'Conseil', angle:'Utilité', hook:'Le seul point à vérifier dans un contrat de traiteur que 90 % des clients oublient.'},
-  {w:3, day:'Lundi', format:'Post LinkedIn', angle:'Coulisses', hook:'Le brief du client disait « simple et convivial ». Voici la traduction en 12 postes de production.'},
-  {w:3, day:'Mercredi', format:'Témoignage', angle:'Preuve sociale', hook:"Ce que la DRH a dit après le séminaire — en 20 secondes de vidéo."},
-  {w:3, day:'Vendredi', format:'Tendance', angle:'Autorité', hook:'3 tendances des événements corporate 2027 qui vont faire exploser vos budgets si vous ne les anticipez pas.'},
-  {w:4, day:'Lundi', format:'Grille utile', angle:'Lead magnet', hook:'Téléchargez notre checklist « 10 jours avant l\'événement » (gratuit, sans formulaire).'},
-  {w:4, day:'Mercredi', format:'Post LinkedIn', angle:'Équipe', hook:'Qui fait quoi dans une équipe de coordination événementielle — et pourquoi ça évite les drames.'},
-  {w:4, day:'Vendredi', format:'Offre', angle:'Conversion', hook:'Il reste 3 créneaux de production en mars. Si votre convention est déjà dans le calendrier, parlons-en maintenant.'}
-];
-const TEMPLATES = [
-  {when:'J+0 · Après un événement réussi', title:'Demande de recommandation', body:`Bonjour {contact},
-
-Merci encore pour votre confiance sur {societe}. J'espère que le résultat était à la hauteur de ce que vous attendiez.
-
-Une question, très concrète : parmi les personnes avec qui vous travaillez, y en a-t-il une ou deux pour qui ce type d'événement se pose dans les prochains mois ?
-
-Je ne demande pas un transfert de contact de votre part — juste le nom d'une personne, et je vous laisse décider du meilleur moment pour lui parler de nous.
-
-Si un mot de votre part vous semble utile, je peux vous envoyer en retour un mini-bilan (chiffres, photos, points d'amélioration) que vous pourrez réutiliser en interne.
-
-Bien à vous,`},
-  {when:'J+3 · Après envoi d\'une proposition', title:'Relance de valeur (pas de "je me permets de relancer")', body:`Bonjour {contact},
-
-Je reviens vers vous sur la proposition envoyée lundi pour {societe}.
-
-En la relisant, une chose me semble mériter votre arbitrage : [l'option A est plus confortable, l'option B tient mieux le budget]. Si vous me dites laquelle vous parle le plus, je peux resserrer le chiffrage sur cette base et vous éviter d'étudier les deux.
-
-Avez-vous 15 minutes jeudi ou vendredi pour en parler ?`,
-},
-  {when:'J+8 · Silence après proposition', title:'Break-up honnête', body:`Bonjour {contact},
-
-Sans nouvelles, je part du principe que le projet a été reporté ou confié ailleurs — c'est parfaitement normal, et je préfère le savoir plutôt que d'encombrer votre boîte mail.
-
-Deux choses si besoin, sans engagement :
-• je garde la proposition active 15 jours de plus ;
-• je peux vous transmettre notre checklist « 10 jours avant l'événement », utile même si vous produisez en interne.
-
-Bonne continuation sur {societe}, et au plaisir de retravailler ensemble.`},
-  {when:'Prospection à froid · LinkedIn / e-mail', title:'Approche par observation (pas par pitch)', body:`Bonjour {contact},
-
-Je viens de voir que {societe} [observation précise : ouvre un nouveau site / a communiqué sur son plan de croissance / organise son assemblée en mars].
-
-Chez nous, on produit ce type de rendez-vous pour des groupes comme [2 références du même secteur] : séminaires 100–400 personnes, avec la coordination incluse.
-
-Rien à vendre aujourd'hui. Si votre convention 2027 est déjà dans les tuyaux, je vous envoie volontiers notre rétroplanning type (1 page) et une fourchette de budget par participant. Ça vous donne un repère de prix avant même de nous solliciter.
-
-Dites-moi si c'est utile.`},
-  {when:'Upsell · Pendant la production', title:'Extension de mission', body:`Bonjour {contact},
-
-Point d'étape : tout est sur les rails pour {societe}.
-
-Deux sujets que je vous soumets pendant qu'il est encore temps :
-1) la captation vidéo des temps forts — environ [X] TND, livrée sous 5 jours, réutilisable en communication interne et réseaux ;
-2) l'enquête de satisfaction à chaud, tablette à la sortie — [Y] TND, et vous arrivez au comité de direction avec des chiffres plutôt qu'une impression.
-
-Si vous validez l'un des deux avant vendredi, on l'intègre au dispositif sans changer le rétroplanning.`},
-  {when:'Réactivation · Client dormant > 6 mois', title:'Réouverture par le calendrier', body:`Bonjour {contact},
-
-Je regarde notre calendrier de production pour le premier semestre et je pense à {societe} : l'an dernier à la même période, vous prépariez {evenement}.
-
-Rien n'est urgent, mais les bons lieux et les bonnes dates se réservent 4 à 6 mois à l'avance. Si vous avez une intention pour cette année, je vous envoie trois options de date et une estimation budgétaire — vous décidez ensuite.
-
-Bonjour à l'équipe,`}
-];
-const SOURCES = [
-  {t:'LinkedIn ciblé', d:'20 profils/semaine : DRH, Dir. marketing, Dir. communication des 200 plus grosses entreprises tunisiennes. Message personnalisé, jamais de copier-coller.'},
-  {t:'Recommandations structurées', d:'À J+2 de chaque événement, une demande explicite de mise en relation. Objectif : 1 nom par événement produit.'},
-  {t:'Hôtels & lieux', d:'Un contact privilégié par hôtel (Laico, Movenpick, Four Seasons, Résidence Tunis). Ils reçoivent les appels des entreprises avant vous : soyez leur option de référence, avec une commission d\'apport claire.'},
-  {t:'Traiteurs & techniques', d:'Les prestataires voient passer des appels d\'offres avant tout le monde. Un déjeuner par mois avec deux d\'entre eux = un flux régulier de leads.'},
-  {t:'Événements professionnels', d:'UTICA, CCI Tunis, chambres de commerce, salons sectoriels : venez avec un cas client imprimé, pas avec une carte de visite.'},
-  {t:'Contenu régulier', d:'3 publications par semaine sur LinkedIn (coulisses, méthode, cas clients). Un contenu de coulisses génère plus de demande entrante qu\'une plaquette.'}
-];
-
-function viewAcquisition(){
-  const done = state.content || [];
-  return pageHead('Croissance', 'Moteur d\'acquisition',
-    'Votre problème n°1 est la visibilité : voici le calendrier éditorial, les messages prêts à envoyer et les canaux à activer.',
-    `<button class="btn" data-action="print">Imprimer</button>`)
-  + `<div class="cols">
-    <div>
-      <div class="card" style="margin-bottom:16px">
-        <div class="cardhead"><h3>Calendrier éditorial — 4 semaines</h3><span class="hint">3 posts / semaine · cochez ce qui est fait</span></div>
-        ${CONTENT_PLAN.map((c,i)=>`<div class="item">
-          <input type="checkbox" data-action="toggle-content" data-i="${i}" ${done.includes(i)?'checked':''} style="width:16px;margin-top:4px;flex:0 0 16px;accent-color:var(--accent)">
-          <div class="txt">
-            <div class="t1" ${done.includes(i)?'style="text-decoration:line-through;opacity:.55"':''}>S${c.w} · ${esc(c.day)} — ${esc(c.angle)}</div>
-            <div class="t2">${esc(c.format)} · « ${esc(c.hook)} »</div>
-          </div>
-        </div>`).join('')}
-      </div>
-      <div class="card">
-        <div class="cardhead"><h3>Canaux à activer</h3><span class="hint">2 actifs + recommandations</span></div>
-        ${SOURCES.map(s=>`<div class="item"><div class="dot"></div><div class="txt">
-          <div class="t1">${esc(s.t)}</div><div class="t2">${esc(s.d)}</div></div></div>`).join('')}
-      </div>
-    </div>
-    <div class="card">
-      <div class="cardhead"><h3>Messages prêts à envoyer</h3><span class="hint">personnalisez, copiez, envoyez</span></div>
-      <div class="formgrid" style="margin-bottom:14px">
-        <div class="field"><label>Contact</label><input id="tplContact" placeholder="Mme Trabelsi"></div>
-        <div class="field"><label>Société</label><input id="tplSociete" placeholder="Banque Zitouna"></div>
-      </div>
-      <div id="tplList">
-        ${TEMPLATES.map((t,i)=>`<div class="tpl">
-          <h4>${esc(t.title)}</h4>
-          <div class="when">${esc(t.when)}</div>
-          <pre>${esc(t.body)}</pre>
-          <button class="btn mini" data-action="copy-tpl" data-i="${i}">Copier le message</button>
-        </div>`).join('')}
-      </div>
-    </div>
-  </div>`;
-}
-
-/* ---------- plan ---------- */
-function viewPlan(){
-  const k = kpis();
-  const weeks = [
-    {n:'Semaines 1–2', title:'Rendre le pipeline visible', items:[
-      'Saisir tous les leads en cours dans le pipeline (même les vieux).',
-      'Dater une prochaine action sur chacun. Aucun lead sans date.',
-      'Calculer votre marge réelle sur les 3 derniers événements avec l\'onglet Devis. Découvrez lesquels vous avez produits à perte.',
-      'Relancer les 5 propositions sans réponse depuis plus de 8 jours (modèle « break-up honnête »).'
-    ]},
-    {n:'Semaines 3–4', title:'Poser le discours', items:[
-      'Choisir 2 secteurs cibles (ex. banque/assurance et industrie) et 1 format signature (ex. séminaire 150–400 pax).',
-      'Écrire une proposition de référence avec le générateur : elle devient votre modèle.',
-      'Mettre à jour LinkedIn : bannière, titre métier, 2 cas clients en « sélection ».',
-      'Publier les 6 premiers posts du calendrier éditorial.'
-    ]},
-    {n:'Semaines 5–8', title:'Générer de la demande entrante', items:[
-      '20 approches LinkedIn par semaine avec le modèle « observation ».',
-      '1 déjeuner par mois avec un hôtel et un traiteur : accord d\'apport d\'affaires écrit.',
-      'Publier 1 étude de cas chiffrée (contexte, dispositif, budget, résultat).',
-      'Offrir un lead magnet : la checklist J-10, échangeable contre un e-mail.'
-    ]},
-    {n:'Semaines 9–13', title:'Augmenter la valeur par affaire', items:[
-      'Intégrer systématiquement 2 options d\'upsell dans chaque devis (captation vidéo, enquête de satisfaction).',
-      'Écrire une offre « contrat annuel » : 3 événements par an, coordination incluse, prix ferme.',
-      'Demander une recommandation à chaque client à J+2 (systématique, pas au feeling).',
-      'Bilan : comparer taux de conversion, panier moyen et marge avant/après sur le cockpit.'
-    ]}
-  ];
-  return pageHead('Trajectoire', 'Plan 90 jours',
-    'Dans l\'ordre : d\'abord la visibilité sur ce qui existe déjà, puis le discours, puis la demande, puis la marge. Ne sautez pas d\'étape.',
-    `<button class="btn" data-action="print">Imprimer le plan</button>`)
-  + `<div class="grid kpis">
-      <div class="card kpi"><div class="lab">Leads à dater</div><div class="val">${state.leads.filter(l=>!l.nextDate && activeLead(l)).length}</div><div class="sub">objectif : 0</div></div>
-      <div class="card kpi"><div class="lab">Relances en retard</div><div class="val ${k.late.length?'t-bad':'t-ok'}">${k.late.length}</div><div class="sub">objectif : 0</div></div>
-      <div class="card kpi accent"><div class="lab">Panier moyen actif</div><div class="val">${money(k.actives.length? k.actives.reduce((a,l)=>a+Number(l.valeur||0),0)/k.actives.length : 0)}</div><div class="sub">le levier le plus rapide</div></div>
-    </div>
-    ${weeks.map(w=>`<div class="card" style="margin-bottom:14px">
-      <div class="cardhead"><h3>${esc(w.n)} — ${esc(w.title)}</h3></div>
-      ${w.items.map(i=>`<div class="item"><div class="dot"></div><div class="txt"><div class="t1">${esc(i)}</div></div></div>`).join('')}
-    </div>`).join('')}
-    <div class="card">
-      <div class="cardhead"><h3>Les 4 chiffres à suivre chaque lundi</h3></div>
-      <div class="small body-text">
-        1. <b>Nombre d'approches sortantes</b> de la semaine (objectif : 20).<br>
-        2. <b>Taux de réponse</b> aux approches (objectif : > 25 %).<br>
-        3. <b>Propositions envoyées</b> (objectif : 2 / semaine).<br>
-        4. <b>Marge moyenne</b> des devis validés (objectif : > 35 %).
-      </div>
-    </div>`;
-}
-
 /* =========================================================
    ROUTEUR
    ========================================================= */
@@ -928,7 +750,7 @@ function route(){
   const h = (location.hash || '#cockpit').slice(1);
   const [base, arg] = h.split('/');
   const main = $('#main');
-  const map = {cockpit:viewCockpit, pipeline:viewPipeline, devis:viewDevis, proposition:viewProposition, acquisition:viewAcquisition, plan:viewPlan};
+  const map = {cockpit:viewCockpit, pipeline:viewPipeline, devis:viewDevis, proposition:viewProposition};
   if(base==='devis' && arg){ main.innerHTML = viewDevisEditor(arg); draft = draft && draft.id===arg ? draft : (state.devis.find(d=>d.id===arg) ? JSON.parse(JSON.stringify(state.devis.find(d=>d.id===arg))) : newDraft()); if(!state.devis.find(d=>d.id===arg)) draft.id = arg; }
   else if(map[base]) main.innerHTML = map[base]();
   else main.innerHTML = viewCockpit();
@@ -942,7 +764,7 @@ function route(){
 
   const eb = $('#embednav');
   if(eb && EMBED){
-    eb.innerHTML = [['cockpit','Cockpit'],['pipeline','Pipeline'],['devis','Devis'],['proposition','Proposition'],['acquisition','Acquisition'],['plan','Plan 90 j']]
+    eb.innerHTML = [['cockpit','Accueil'],['pipeline','Prospects'],['devis','Devis'],['proposition','Proposition']]
       .map(([r,l]) => `<a href="#${r}" class="${base===r?'active':''}">${l}</a>`).join('');
   }
   postHeight();
@@ -974,6 +796,7 @@ document.addEventListener('click', e=>{
   const a = t.dataset.action;
 
   if(a==='new-lead'){ openLeadModal(null); }
+  if(a==='go-prospects'){ location.hash = '#pipeline'; }
   if(a==='edit-lead'){ openLeadModal(t.dataset.id); }
   if(a==='move'){
     const l = state.leads.find(x=>x.id===t.dataset.id);
@@ -987,8 +810,9 @@ document.addEventListener('click', e=>{
   if(a==='open-devis'){ draft = JSON.parse(JSON.stringify(state.devis.find(d=>d.id===t.dataset.id) || newDraft())); location.hash = '#devis/'+draft.id; route(); }
   if(a==='back-devis'){ draft = null; location.hash = '#devis'; }
   if(a==='add-line'){
-    const p = LINE_PRESETS[Number(t.dataset.i)];
-    draft.lines.push({label:p.label, cat:p.cat, qty:1, cost:0, coef:p.coef});
+    const preset = LINE_PRESETS[Number(t.dataset.i)];
+    if(!preset) return;
+    draft.lines.push({label:preset.label, cat:preset.cat, qty:1, cost:0, coef:preset.coef});
     refreshDevis();
   }
   if(a==='del-line'){ draft.lines.splice(Number(t.dataset.i),1); refreshDevis(); }
@@ -1021,20 +845,12 @@ document.addEventListener('click', e=>{
     const txt = tpl.body.replace(/\{contact\}/g, contact).replace(/\{societe\}/g, societe).replace(/\{evenement\}/g, 'votre événement');
     copyText(txt, 'Message copié');
   }
-  if(a==='toggle-content'){
-    const i = Number(t.dataset.i);
-    const arr = state.content || [];
-    const k = arr.indexOf(i);
-    if(k>=0) arr.splice(k,1); else arr.push(i);
-    state.content = arr; save();
-    const item = t.closest('.item'); const title = item.querySelector('.t1');
-    if(title) title.style.cssText = k>=0 ? '' : 'text-decoration:line-through;opacity:.55';
-  }
+
   if(a==='export'){ download('cockpit-agence-'+todayISO()+'.json', JSON.stringify(state,null,2), 'application/json'); }
   if(a==='exportCsv'){
     const head = ['societe','contact','secteur','evenement','pax','valeur','source','stage','next','nextDate','notes'];
     const csv = [head.join(';')].concat(state.leads.map(l=>head.map(h=>'"'+String(l[h]==null?'':l[h]).replace(/"/g,'""')+'"').join(';'))).join('\n');
-    download('leads-'+todayISO()+'.csv', '\ufeff'+csv, 'text/csv');
+    download('prospects-'+todayISO()+'.csv', '\ufeff'+csv, 'text/csv');
   }
   if(a==='import'){ $('#fileinput').click(); }
   if(a==='modal-close'){ closeModal(); }
@@ -1063,7 +879,7 @@ document.addEventListener('input', e=>{
   if(el.dataset && el.dataset.pfield!==undefined){
     state.proposal[el.dataset.pfield] = el.value;
     save();
-    const pt = $('#proposalText'); if(pt) pt.textContent = buildProposal(state.proposal);
+    const pt = $('#proposalText'); if(pt) pt.textContent = proposalIsBlank(state.proposal) ? 'Complétez les informations à gauche pour afficher la proposition.' : buildProposal(state.proposal);
     return;
   }
   if(el.id==='search'){
@@ -1101,17 +917,17 @@ function openLeadModal(id){
   const opts = STAGES.map(s=>`<option value="${s.id}" ${l.stage===s.id?'selected':''}>${s.label}</option>`).join('');
   const srcs = ['Recommandation','LinkedIn','Appel entrant','Salon','Site web','Partenaire hôtel','Traiteur','Autre'];
   $('#modalhost').innerHTML = `<div class="overlay"><div class="modal">
-    <h3>${id?'Modifier le lead':'Nouveau lead'}</h3>
+    <h3>${id?'Modifier le prospect':'Nouveau prospect'}</h3>
     <div class="formgrid">
       <div class="field"><label>Société *</label><input id="m-societe" value="${esc(l.societe)}"></div>
       <div class="field"><label>Contact</label><input id="m-contact" value="${esc(l.contact)}"></div>
       <div class="field"><label>Secteur</label><input id="m-secteur" value="${esc(l.secteur)}"></div>
-      <div class="field"><label>Type d'événement</label><input id="m-evenement" value="${esc(l.evenement)}" placeholder="Séminaire annuel 300 pax"></div>
+      <div class="field"><label>Type d'événement</label><input id="m-evenement" value="${esc(l.evenement)}" placeholder="Nom ou type d’événement"></div>
       <div class="field"><label>Participants</label><input id="m-pax" type="number" value="${esc(l.pax)}"></div>
       <div class="field"><label>Valeur estimée (TND)</label><input id="m-valeur" type="number" value="${esc(l.valeur)}"></div>
       <div class="field"><label>Source</label><select id="m-source">${srcs.map(s=>`<option ${l.source===s?'selected':''}>${s}</option>`).join('')}</select></div>
       <div class="field"><label>Étape</label><select id="m-stage">${opts}</select></div>
-      <div class="field full"><label>Prochaine action</label><input id="m-next" value="${esc(l.next)}" placeholder="Appeler pour valider le lieu"></div>
+      <div class="field full"><label>Prochaine action</label><input id="m-next" value="${esc(l.next)}" placeholder="Action à réaliser"></div>
       <div class="field full"><label>Date de la prochaine action</label><input id="m-nextDate" type="date" value="${esc(l.nextDate)}"></div>
       <div class="field full"><label>Notes</label><textarea id="m-notes" rows="2">${esc(l.notes)}</textarea></div>
     </div>
@@ -1131,11 +947,11 @@ function openLeadModal(id){
     };
     const i = state.leads.findIndex(x=>x.id===l.id);
     if(i>=0) state.leads[i] = obj; else state.leads.push(obj);
-    save(); closeModal(); route(); toast('Lead enregistré');
+    save(); closeModal(); route(); toast('Prospect enregistré');
   });
   $('#modalhost').querySelector('[data-action="modal-delete"]')?.addEventListener('click', ev=>{
     state.leads = state.leads.filter(x=>x.id!==ev.target.dataset.id);
-    save(); closeModal(); route(); toast('Lead supprimé');
+    save(); closeModal(); route(); toast('Prospect supprimé');
   });
   $('#modalhost').querySelector('.overlay').addEventListener('click', ev=>{ if(ev.target.classList.contains('overlay')) closeModal(); });
   const f = $('#m-societe'); if(f) f.focus();
@@ -1167,13 +983,18 @@ function download(name, content, type){
 
 /* ---------- init ---------- */
 async function bootstrap(){
+  let remoteExamplesRemoved = false;
   if (REMOTE_API) {
     try {
       const r = await fetch(REMOTE_API + '/state', {credentials:'include'});
       if (r.ok) {
         const d = await r.json();
         if (d && typeof d === 'object') {
-          if (Array.isArray(d.leads)) state.leads = d.leads;
+          if (Array.isArray(d.leads)) {
+            const cleanLeads = removeOldDemoLeads(d.leads);
+            remoteExamplesRemoved = cleanLeads.length !== d.leads.length;
+            state.leads = cleanLeads;
+          }
           if (Array.isArray(d.devis)) state.devis = d.devis;
           if (d.proposal && typeof d.proposal === 'object') state.proposal = Object.assign({}, state.proposal, d.proposal);
           if (Array.isArray(d.content)) state.content = d.content;
@@ -1183,6 +1004,7 @@ async function bootstrap(){
       }
     } catch(e) { /* repli : données locales */ }
   }
+  if (remoteExamplesRemoved) save();
   route();
 }
 bootstrap();
