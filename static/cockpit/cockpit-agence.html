@@ -525,7 +525,7 @@ const LINE_PRESETS = [
   {cat:'Print', label:'Goodies, print, signalétique', coef:1.60}
 ];
 function newDraft(){
-  return {id:uid(), client:'', event:'', date:'', pax:'', remise:0, tva:Number(state.profile.tva||19), lines:[], created:todayISO()};
+  return {id:uid(), client:'', event:'', date:'', pax:'', remise:0, tva:Number(state.profile.tva||19), lines:[], customColumns:[], created:todayISO()};
 }
 function lineTotals(l){
   const qty = Number(l.qty)||0, cost = Number(l.cost)||0, coef = Number(l.coef)||0;
@@ -573,6 +573,7 @@ function viewDevisEditor(id){
     const found = state.devis.find(d=>d.id===id);
     draft = found ? JSON.parse(JSON.stringify(found)) : newDraft();
   }
+  if(!Array.isArray(draft.customColumns)) draft.customColumns = [];
   return pageHead('Devis', draft.client ? 'Devis — '+esc(draft.client) : 'Nouveau devis',
     'Renseignez le coût d\'achat réel. Le prix de vente, la marge et la TVA se calculent automatiquement.',
     `<button class="btn" data-action="back-devis">← Liste</button>
@@ -588,16 +589,18 @@ function viewDevisEditor(id){
       <div class="sep"></div>
       <div class="chips">
         ${LINE_PRESETS.map((p,i)=>`<button class="chip" data-action="add-line" data-i="${i}">+ ${esc(p.label)}</button>`).join('')}
+        <button class="chip" data-action="add-custom-column">+ Ajouter ma colonne</button>
       </div>
       <div style="overflow-x:auto">
       <table id="linetable">
         <thead><tr>
           <th style="min-width:190px">Désignation</th><th>Catégorie</th>
+          ${(draft.customColumns||[]).map(col=>`<th style="min-width:130px"><span>${esc(col.label)}</span> <button type="button" class="btn mini danger" data-action="remove-custom-column" data-key="${esc(col.key)}" title="Supprimer cette colonne" aria-label="Supprimer la colonne ${esc(col.label)}">×</button></th>`).join('')}
           <th style="width:70px" class="num">Qté</th><th style="width:110px" class="num">Coût unit.</th>
           <th style="width:80px" class="num">Coef</th><th style="width:110px" class="num">PV unit.</th>
           <th style="width:110px" class="num">Total HT</th><th style="width:34px"></th>
         </tr></thead>
-        <tbody id="linebody">${draft.lines.map((l,i)=>lineRow(l,i)).join('') || `<tr><td colspan="8" class="empty">Ajoutez une ligne (ou partez des chips ci-dessus).</td></tr>`}</tbody>
+        <tbody id="linebody">${draft.lines.map((l,i)=>lineRow(l,i)).join('') || `<tr><td colspan="${8+(draft.customColumns||[]).length}" class="empty">Ajoutez une ligne (ou partez des boutons ci-dessus).</td></tr>`}</tbody>
       </table>
       </div>
       <div class="totals" id="totals">${totalsHTML(draft)}</div>
@@ -610,9 +613,13 @@ function viewDevisEditor(id){
 }
 function lineRow(l, i){
   const t = lineTotals(l);
+  const customCells = (draft.customColumns||[]).map(col =>
+    `<td><input data-line="${i}" data-custom-key="${esc(col.key)}" value="${esc((l.custom||{})[col.key]||'')}" aria-label="${esc(col.label)}"></td>`
+  ).join('');
   return `<tr data-row="${i}">
     <td><input data-line="${i}" data-k="label" value="${esc(l.label)}" placeholder="Désignation"></td>
     <td><input data-line="${i}" data-k="cat" value="${esc(l.cat)}" placeholder="Catégorie"></td>
+    ${customCells}
     <td><input class="num" type="number" data-line="${i}" data-k="qty" value="${esc(l.qty)}" min="0"></td>
     <td><input class="num" type="number" data-line="${i}" data-k="cost" value="${esc(l.cost)}" min="0"></td>
     <td><input class="num" type="number" data-line="${i}" data-k="coef" value="${esc(l.coef)}" step="0.05" min="1"></td>
@@ -637,7 +644,7 @@ function refreshDevis(){
   const body = $('#linebody');
   if(!body) return;
   if(!draft.lines.length){
-    body.innerHTML = `<tr><td colspan="8" class="empty">Ajoutez une ligne (ou partez des chips ci-dessus).</td></tr>`;
+    body.innerHTML = `<tr><td colspan="${8+(draft.customColumns||[]).length}" class="empty">Ajoutez une ligne (ou partez des boutons ci-dessus).</td></tr>`;
   } else {
     body.innerHTML = draft.lines.map((l,i)=>lineRow(l,i)).join('');
   }
@@ -812,8 +819,25 @@ document.addEventListener('click', e=>{
   if(a==='add-line'){
     const preset = LINE_PRESETS[Number(t.dataset.i)];
     if(!preset) return;
-    draft.lines.push({label:preset.label, cat:preset.cat, qty:1, cost:0, coef:preset.coef});
+    draft.lines.push({label:preset.label, cat:preset.cat, qty:1, cost:0, coef:preset.coef, custom:{}});
     refreshDevis();
+  }
+  if(a==='add-custom-column'){
+    const label = window.prompt('Nom de la colonne à ajouter :');
+    if(!label || !label.trim()) return;
+    draft.customColumns = draft.customColumns || [];
+    if(draft.customColumns.some(col=>col.label.toLowerCase()===label.trim().toLowerCase())){
+      toast('Cette colonne existe déjà'); return;
+    }
+    draft.customColumns.push({key:'custom_'+uid(), label:label.trim()});
+    route();
+  }
+  if(a==='remove-custom-column'){
+    const col = (draft.customColumns||[]).find(item=>item.key===t.dataset.key);
+    if(!col || !window.confirm('Supprimer la colonne « '+col.label+' » et ses valeurs ?')) return;
+    draft.customColumns = draft.customColumns.filter(item=>item.key!==col.key);
+    draft.lines.forEach(line=>{ if(line.custom) delete line.custom[col.key]; });
+    route();
   }
   if(a==='del-line'){ draft.lines.splice(Number(t.dataset.i),1); refreshDevis(); }
   if(a==='save-devis'){
@@ -863,6 +887,13 @@ document.addEventListener('input', e=>{
     const k = el.dataset.dfield;
     draft[k] = el.value;
     if(k==='remise' || k==='tva'){ const tot = $('#totals'); if(tot) tot.innerHTML = totalsHTML(draft); }
+    return;
+  }
+  if(el.dataset && el.dataset.customKey!==undefined && draft){
+    const i = Number(el.dataset.line), key = el.dataset.customKey;
+    if(!draft.lines[i]) return;
+    draft.lines[i].custom = draft.lines[i].custom || {};
+    draft.lines[i].custom[key] = el.value;
     return;
   }
   if(el.dataset && el.dataset.line!==undefined && draft){
