@@ -209,10 +209,38 @@
   .chip:hover{border-color:var(--accent);color:var(--accent);border-style:solid}
 
   .proposal{
-    background:var(--surface2);border:1px solid var(--line);border-radius:12px;padding:20px 22px;
-    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.3px;line-height:1.65;
-    white-space:pre-wrap;max-height:540px;overflow:auto;color:var(--txt);
+    background:#F1F5F9;border:1px solid var(--line);border-radius:12px;padding:12px;
+    font-family:var(--font-body);font-size:13px;line-height:1.6;
+    white-space:normal;max-height:760px;overflow:auto;color:#0F172A;
   }
+  .proposal-layout{grid-template-columns:minmax(300px,.9fr) minmax(420px,1.1fr);align-items:start}
+  .proposal-sheet{background:#fff;border:1px solid #E2E8F0;border-radius:10px;overflow:hidden;box-shadow:0 4px 18px rgba(11,29,58,.10);min-height:620px}
+  .proposal-doc-head{display:flex;justify-content:space-between;align-items:center;gap:16px;padding:22px;background:#0B1D3A;color:#fff}
+  .proposal-doc-brand{display:flex;align-items:center;gap:13px;min-width:0}
+  .proposal-doc-brand img{width:78px;height:58px;object-fit:contain;background:#fff;border-radius:7px;padding:4px}
+  .proposal-logo-placeholder{width:78px;height:58px;border:1px dashed #94A3B8;border-radius:7px;display:grid;place-items:center;color:#64748B;background:#F8FAFC;font-size:10px;font-weight:700;letter-spacing:.12em}
+  .proposal-brand-name{font:600 18px var(--font-display);overflow-wrap:anywhere}
+  .proposal-brand-contact{font-size:10px;color:#CBD5E1;margin-top:3px;overflow-wrap:anywhere}
+  .proposal-doc-kind{text-align:right;font-size:9px;letter-spacing:.16em;text-transform:uppercase;color:#CBD5E1}
+  .proposal-doc-body{padding:26px}
+  .proposal-doc-kicker{font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:#C41E3A;font-weight:700}
+  .proposal-doc-body h2{font:600 26px var(--font-display);color:#0B1D3A;margin:5px 0}
+  .proposal-doc-event{font-size:14px;color:#475569;margin:0 0 18px}
+  .proposal-facts{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;margin:18px 0 24px}
+  .proposal-fact{padding:10px 12px;background:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;min-width:0}
+  .proposal-fact span{display:block;font-size:9px;color:#64748B;letter-spacing:.1em;text-transform:uppercase}
+  .proposal-fact strong{display:block;font-size:12px;color:#0F172A;margin-top:3px;overflow-wrap:anywhere}
+  .proposal-section{margin:20px 0}
+  .proposal-section h3{font:600 15px var(--font-display);color:#0B1D3A;border-bottom:1px solid #E2E8F0;padding-bottom:6px;margin-bottom:7px}
+  .proposal-section p{white-space:pre-wrap;margin:0;color:#334155;font-size:12px;overflow-wrap:anywhere}
+  .proposal-budget{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 16px;background:#FDE8EC;border-left:4px solid #C41E3A;border-radius:7px;margin:20px 0}
+  .proposal-budget span{font-size:10px;color:#64748B;text-transform:uppercase;letter-spacing:.1em}
+  .proposal-budget strong{font:600 20px var(--font-display);color:#A01830}
+  .proposal-doc-footer{border-top:1px solid #E2E8F0;padding-top:14px;margin-top:24px;color:#64748B;font-size:10px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}
+  .proposal-profile-logo{display:flex;align-items:center;gap:12px;margin:8px 0 14px}
+  .proposal-profile-logo img{width:82px;height:60px;object-fit:contain;background:#fff;border:1px solid var(--line);border-radius:8px;padding:4px}
+  @media(max-width:900px){.proposal-layout{grid-template-columns:1fr}.proposal-doc-body{padding:18px}.proposal-doc-head{padding:16px}}
+  @media print{.proposal{max-height:none;overflow:visible;background:#fff;padding:0;border:0}.proposal-sheet{box-shadow:none;border:0}.proposal-layout{display:block}.proposal-layout>div:first-child{display:none}}
   .tpl{background:var(--surface2);border:1px solid var(--line);border-radius:11px;padding:13px 15px;margin-bottom:10px}
   .tpl h4{margin:0 0 4px;font-size:13px;font-family:var(--font-body);letter-spacing:.02em;color:var(--txt)}
   .tpl .when{font-size:11px;color:var(--accent);margin-bottom:8px;font-weight:600}
@@ -387,7 +415,7 @@ const state = {
   devis: store.get('devis', []),
   proposal: store.get('proposal', {client:'', secteur:'', objectif:'', event:'', date:'', lieu:'', pax:'', budget:'', concept:'', options:''}),
   content: store.get('content', []),
-  profile: store.get('profile', {agency:'Imagine Events Tunisia', contact:'', tel:'', mail:'', tva:19})
+  profile: Object.assign({agency:'Imagine Events Tunisia', contact:'', tel:'', mail:'', tva:19, logoData:''}, store.get('profile', {}))
 };
 function save(){
   store.set('leads', state.leads); store.set('devis', state.devis); store.set('proposal', state.proposal);
@@ -654,36 +682,100 @@ function refreshDevis(){
 /* ---------- proposition ---------- */
 function viewProposition(){
   const p = state.proposal;
+  const profile = state.profile;
   const text = proposalIsBlank(p) ? '' : buildProposal(p);
   return pageHead('Documents', 'Préparer une proposition',
-    'Renseignez les informations du client et de l’événement. Le texte se construira automatiquement.',
+    'Complétez les informations de votre entreprise et de l’événement. L’aperçu se met à jour en direct.',
     text ? `<button class="btn" data-action="copy-proposal">Copier le texte</button>
      <button class="btn" data-action="print">Imprimer / PDF</button>
      <button class="btn primary" data-action="mail-proposal">Envoyer par e-mail</button>` : '')
-  + `<div class="cols">
-      <div class="card">
-        <div class="cardhead"><h3>Brief</h3><span class="hint">enregistré automatiquement</span></div>
-        <div class="formgrid">
-          <div class="field"><label>Client</label><input data-pfield="client" value="${esc(p.client)}" placeholder="Nom du client"></div>
-          <div class="field"><label>Secteur / interlocuteur</label><input data-pfield="secteur" value="${esc(p.secteur)}" placeholder="Nom du contact"></div>
-          <div class="field"><label>Événement</label><input data-pfield="event" value="${esc(p.event)}" placeholder="Type d’événement"></div>
-          <div class="field"><label>Date</label><input type="date" data-pfield="date" value="${esc(p.date)}"></div>
-          <div class="field"><label>Lieu</label><input data-pfield="lieu" value="${esc(p.lieu)}" placeholder="Ville ou lieu"></div>
-          <div class="field"><label>Participants</label><input type="number" data-pfield="pax" value="${esc(p.pax)}" placeholder="Nombre de participants"></div>
-          <div class="field full"><label>Budget indicatif (TND HT)</label><input type="number" data-pfield="budget" value="${esc(p.budget)}" placeholder="Montant en TND"></div>
-          <div class="field full"><label>Objectif du client</label><textarea rows="2" data-pfield="objectif" placeholder="Décrivez en une phrase ce que le client souhaite obtenir.">${esc(p.objectif)}</textarea></div>
-          <div class="field full"><label>Concept proposé</label><textarea rows="3" data-pfield="concept" placeholder="Décrivez les grandes lignes de l’événement proposé.">${esc(p.concept)}</textarea></div>
-          <div class="field full"><label>Options / variantes</label><textarea rows="2" data-pfield="options" placeholder="Ajoutez une autre option si nécessaire.">${esc(p.options)}</textarea></div>
+  + `<div class="cols proposal-layout">
+      <div>
+        <div class="card" style="margin-bottom:14px">
+          <div class="cardhead"><h3>Votre entreprise</h3><span class="hint">Affiché sur la proposition</span></div>
+          <div class="proposal-profile-logo">
+            <div id="proposalLogoPreview">${proposalLogoMarkup('')}</div>
+            <div><input type="file" id="proposalLogoFile" accept="image/png,image/jpeg,image/webp" aria-label="Choisir le logo de l’entreprise">
+              <div class="small muted" style="margin-top:5px">Logo PNG, JPEG ou WebP. Il sera redimensionné automatiquement.</div>
+              ${profile.logoData ? '<button class="btn mini danger" data-action="remove-company-logo" style="margin-top:7px">Retirer le logo</button>' : ''}
+            </div>
+          </div>
+          <div class="formgrid">
+            <div class="field"><label>Nom de l’entreprise</label><input data-profilefield="agency" value="${esc(profile.agency||'')}"></div>
+            <div class="field"><label>Votre nom</label><input data-profilefield="contact" value="${esc(profile.contact||'')}"></div>
+            <div class="field"><label>Téléphone</label><input data-profilefield="tel" value="${esc(profile.tel||'')}"></div>
+            <div class="field"><label>E-mail</label><input type="email" data-profilefield="mail" value="${esc(profile.mail||'')}"></div>
+          </div>
+        </div>
+        <div class="card">
+          <div class="cardhead"><h3>Informations de la proposition</h3><span class="hint">Enregistrées automatiquement</span></div>
+          <div class="formgrid">
+            <div class="field"><label>Client</label><input data-pfield="client" value="${esc(p.client)}" placeholder="Nom du client"></div>
+            <div class="field"><label>Contact client</label><input data-pfield="secteur" value="${esc(p.secteur)}" placeholder="Nom du contact"></div>
+            <div class="field"><label>Événement</label><input data-pfield="event" value="${esc(p.event)}" placeholder="Type d’événement"></div>
+            <div class="field"><label>Date</label><input type="date" data-pfield="date" value="${esc(p.date)}"></div>
+            <div class="field"><label>Lieu</label><input data-pfield="lieu" value="${esc(p.lieu)}" placeholder="Ville ou lieu"></div>
+            <div class="field"><label>Participants</label><input type="number" data-pfield="pax" value="${esc(p.pax)}" placeholder="Nombre de participants"></div>
+            <div class="field full"><label>Budget indicatif (TND HT)</label><input type="number" data-pfield="budget" value="${esc(p.budget)}" placeholder="Montant en TND"></div>
+            <div class="field full"><label>Objectif du client</label><textarea rows="2" data-pfield="objectif" placeholder="Que souhaite obtenir le client ?">${esc(p.objectif)}</textarea></div>
+            <div class="field full"><label>Concept proposé</label><textarea rows="3" data-pfield="concept" placeholder="Décrivez votre proposition pour l’événement.">${esc(p.concept)}</textarea></div>
+            <div class="field full"><label>Options / variantes</label><textarea rows="2" data-pfield="options" placeholder="Ajoutez les options éventuelles.">${esc(p.options)}</textarea></div>
+          </div>
         </div>
       </div>
-      <div>
-        <div class="card">
-          <div class="cardhead"><h3>Aperçu</h3><span class="hint">${text ? text.split('\n').length+' lignes' : 'À compléter'}</span></div>
-          <div class="proposal" id="proposalText">${text ? esc(text) : 'Complétez les informations à gauche pour afficher la proposition.'}</div>
-        </div>
+      <div class="card">
+        <div class="cardhead"><h3>Aperçu de la proposition</h3><span class="hint" id="proposalLineHint">${text ? text.split(String.fromCharCode(10)).length+' lignes' : 'À compléter'}</span></div>
+        <div class="proposal" id="proposalText">${proposalPreviewHTML(p)}</div>
       </div>
     </div>`;
 }
+function proposalLogoMarkup(extraClass){
+  const logo = String(state.profile.logoData || '');
+  const allowedPrefix = ['data:image/png;base64,','data:image/jpeg;base64,','data:image/webp;base64,'].some(prefix=>logo.startsWith(prefix));
+  if(allowedPrefix && logo.length <= 600000){
+    return `<img class="${esc(extraClass||'proposal-doc-logo')}" src="${esc(logo)}" alt="Logo ${esc(state.profile.agency||'entreprise')}">`;
+  }
+  return `<div class="proposal-logo-placeholder ${esc(extraClass||'')}">LOGO</div>`;
+}
+function proposalPreviewHTML(p){
+  const profile = state.profile;
+  const safe = value => esc(String(value||'').trim() || 'À compléter');
+  const date = p.date ? frDate(p.date) : 'À définir';
+  const budget = p.budget ? money(p.budget)+' HT' : 'À définir';
+  const contactLine = [profile.contact, profile.tel, profile.mail].filter(Boolean).map(esc).join(' · ');
+  return `<article class="proposal-sheet">
+    <header class="proposal-doc-head">
+      <div class="proposal-doc-brand">${proposalLogoMarkup('')}<div>
+        <div class="proposal-brand-name">${safe(profile.agency||'Votre entreprise')}</div>
+        ${contactLine ? `<div class="proposal-brand-contact">${contactLine}</div>` : ''}
+      </div></div>
+      <div class="proposal-doc-kind">Proposition commerciale<br><span>${frDate(todayISO())}</span></div>
+    </header>
+    <div class="proposal-doc-body">
+      <div class="proposal-doc-kicker">Proposition pour</div>
+      <h2>${safe(p.client)}</h2>
+      <p class="proposal-doc-event">${safe(p.event)}</p>
+      <div class="proposal-facts">
+        <div class="proposal-fact"><span>Date</span><strong>${esc(date)}</strong></div>
+        <div class="proposal-fact"><span>Lieu</span><strong>${safe(p.lieu)}</strong></div>
+        <div class="proposal-fact"><span>Contact</span><strong>${safe(p.secteur)}</strong></div>
+        <div class="proposal-fact"><span>Participants</span><strong>${p.pax ? esc(p.pax)+' personnes' : 'À compléter'}</strong></div>
+      </div>
+      <section class="proposal-section"><h3>Votre besoin</h3><p>${safe(p.objectif)}</p></section>
+      <section class="proposal-section"><h3>Notre proposition</h3><p>${safe(p.concept)}</p></section>
+      ${p.options ? `<section class="proposal-section"><h3>Options</h3><p>${esc(p.options)}</p></section>` : ''}
+      <div class="proposal-budget"><span>Budget indicatif hors taxes</span><strong>${esc(budget)}</strong></div>
+      <footer class="proposal-doc-footer"><span>${safe(profile.agency||'Votre entreprise')}</span><span>${contactLine || 'Coordonnées à compléter'}</span></footer>
+    </div>
+  </article>`;
+}
+function refreshProposalPreview(){
+  const preview = $('#proposalText');
+  if(preview) preview.innerHTML = proposalPreviewHTML(state.proposal);
+  const hint = $('#proposalLineHint');
+  if(hint) hint.textContent = proposalIsBlank(state.proposal) ? 'À compléter' : buildProposal(state.proposal).split(String.fromCharCode(10)).length+' lignes';
+}
+
 function proposalIsBlank(p){
   return ['client','secteur','objectif','event','date','lieu','pax','budget','concept','options']
     .every(k => !String(p[k] || '').trim());
@@ -855,6 +947,10 @@ document.addEventListener('click', e=>{
     save(); toast('Proposition pré-remplie depuis le devis'); location.hash = '#proposition';
   }
   if(a==='copy-proposal'){ copyText(buildProposal(state.proposal), 'Proposition copiée'); }
+  if(a==='remove-company-logo'){
+    state.profile.logoData = '';
+    save(); route();
+  }
   if(a==='print'){ window.print(); }
   if(a==='mail-proposal'){
     const p = state.proposal;
@@ -907,10 +1003,14 @@ document.addEventListener('input', e=>{
     const tt = $('#totals'); if(tt) tt.innerHTML = totalsHTML(draft);
     return;
   }
+  if(el.dataset && el.dataset.profilefield!==undefined){
+    state.profile[el.dataset.profilefield] = el.value;
+    save(); refreshProposalPreview();
+    return;
+  }
   if(el.dataset && el.dataset.pfield!==undefined){
     state.proposal[el.dataset.pfield] = el.value;
-    save();
-    const pt = $('#proposalText'); if(pt) pt.textContent = proposalIsBlank(state.proposal) ? 'Complétez les informations à gauche pour afficher la proposition.' : buildProposal(state.proposal);
+    save(); refreshProposalPreview();
     return;
   }
   if(el.id==='search'){
@@ -921,8 +1021,42 @@ document.addEventListener('input', e=>{
   }
 });
 
-/* film picker */
+function loadCompanyLogo(file){
+  const allowed = ['image/png','image/jpeg','image/webp'];
+  if(!allowed.includes(file.type)){ toast('Choisissez un logo PNG, JPEG ou WebP'); return; }
+  if(file.size > 5*1024*1024){ toast('Le fichier du logo doit faire moins de 5 Mo'); return; }
+  const reader = new FileReader();
+  reader.onerror = () => toast('Impossible de lire ce fichier');
+  reader.onload = () => {
+    const image = new Image();
+    image.onerror = () => toast('Cette image ne peut pas être affichée');
+    image.onload = () => {
+      if(!image.naturalWidth || !image.naturalHeight || image.naturalWidth*image.naturalHeight > 50000000){
+        toast('Dimensions du logo trop grandes'); return;
+      }
+      const scale = Math.min(1, 800/image.naturalWidth, 300/image.naturalHeight);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(image.naturalWidth*scale));
+      canvas.height = Math.max(1, Math.round(image.naturalHeight*scale));
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(image,0,0,canvas.width,canvas.height);
+      const logo = canvas.toDataURL('image/jpeg',0.84);
+      if(logo.length > 600000){ toast('Le logo reste trop volumineux après réduction'); return; }
+      state.profile.logoData = logo;
+      save(); route(); toast('Logo ajouté à votre entreprise');
+    };
+    image.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+/* Importation et logo d'entreprise */
 document.addEventListener('change', e=>{
+  if(e.target.id==='proposalLogoFile' && e.target.files && e.target.files[0]){
+    loadCompanyLogo(e.target.files[0]);
+    e.target.value = '';
+  }
   if(e.target.id==='fileinput' && e.target.files && e.target.files[0]){
     const f = e.target.files[0];
     const r = new FileReader();

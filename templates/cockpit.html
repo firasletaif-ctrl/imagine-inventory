@@ -11,11 +11,6 @@
     border:1px solid #C9DAF0;color:var(--blue-deep);border-radius:14px;padding:.8rem 1.05rem;
     font-size:.82rem;margin-bottom:1rem;line-height:1.5}
   .cockpit-hint b{font-weight:700}
-  .cockpit-tools{display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:1rem}
-  .cockpit-tools a{display:inline-flex;align-items:center;gap:.35rem;font-size:.8rem;font-weight:600;
-    color:var(--blue-deep);background:var(--gray-50);border:1px solid var(--gray-200);
-    border-radius:100px;padding:.5rem .95rem;min-height:38px;text-decoration:none;transition:background .18s,border-color .18s}
-  .cockpit-tools a:hover{background:var(--blue-pale);border-color:#C9DAF0}
   @media(max-width:900px){.cockpit-panel iframe{height:2200px}}
 </style>
 {% endblock %}
@@ -28,13 +23,6 @@
         <p>Ajoutez vos prospects, notez les prochaines relances et préparez vos devis au même endroit.</p>
     </div>
 
-    <div class="cockpit-tools">
-        <a href="#cockpit" onclick="cockpitGo('cockpit');return false;"><span class="ui-icon" aria-hidden="true">home</span> Accueil</a>
-        <a href="#pipeline" onclick="cockpitGo('pipeline');return false;"><span class="ui-icon" aria-hidden="true">groups</span> Prospects</a>
-        <a href="#devis" onclick="cockpitGo('devis');return false;"><span class="ui-icon" aria-hidden="true">calculate</span> Devis</a>
-        <a href="#proposition" onclick="cockpitGo('proposition');return false;"><span class="ui-icon" aria-hidden="true">description</span> Proposition</a>
-    </div>
-
     <div class="cockpit-hint">
         <span style="font-size:1.05rem;line-height:1"><span class="ui-icon" aria-hidden="true">info</span></span>
         <div>Vos données sont enregistrées dans la base du site (pas dans le navigateur) : elles vous suivent
@@ -44,7 +32,7 @@
 
     <div class="cockpit-panel">
         <iframe id="cockpitFrame" title="Suivi commercial"
-                src="{{ url_for('static', filename='cockpit/cockpit-agence.html') }}?embed=1&amp;api={{ url_for('cockpit_api_state') }}&amp;v=2"
+                src="{{ url_for('static', filename='cockpit/cockpit-agence.html') }}?embed=1&amp;api={{ url_for('cockpit_api_state') }}&amp;v=3"
                 loading="lazy"></iframe>
     </div>
 
@@ -63,10 +51,6 @@
       frame.style.height = Math.max(700, Number(e.data.height) || 0) + 'px';
     });
 
-    /* Raccourcis au-dessus du cadre : on pilote le cockpit sans le recharger. */
-    window.cockpitGo = function (route) {
-      try { frame.contentWindow.location.hash = '#' + route; } catch (err) { /* cross-origin : ignore */ }
-    };
   })();
 </script>
 {% endblock %}
