@@ -1,5 +1,5 @@
-/* Connexion Imagine Inventory — mise en page dédiée, sans modifier l'inscription. */
-.main-content.login-layout {
+/* Écrans de connexion et d'inscription Imagine Inventory — styles d'authentification partagés. */
+.main-content.auth-layout {
     display: flex;
     flex-direction: column;
     justify-content: center;
@@ -11,8 +11,8 @@
     padding: 34px clamp(18px, 4vw, 64px);
     background: #f6f4f8;
 }
-.main-content.login-layout > .login-page { width: 100%; max-width: none; margin: 0; }
-.main-content.login-layout > .app-footer { display: none; }
+.main-content.auth-layout > .login-page { width: 100%; max-width: none; margin: 0; }
+.main-content.auth-layout > .app-footer { display: none; }
 
 .login-page.auth-page {
     --login-ink: #28234f;
@@ -289,7 +289,7 @@
 .login-secure-icon { color: #7772a6; font-size: .95rem; }
 
 @media (max-width: 1024px) {
-    .main-content.login-layout { padding: 24px; }
+    .main-content.auth-layout { padding: 24px; }
     .login-page.auth-page { min-height: auto; }
     .login-page .auth-shell { width: min(100%, 570px); min-height: auto; grid-template-columns: 1fr; }
     .login-page .auth-brand { min-height: 350px; padding: 34px 42px 30px; }
@@ -299,7 +299,7 @@
     .login-brand-foot { display: none; }
 }
 @media (max-width: 600px) {
-    .main-content.login-layout { justify-content: flex-start; padding: 12px; }
+    .main-content.auth-layout { justify-content: flex-start; padding: 12px; }
     .login-page.auth-page { align-items: flex-start; }
     .login-page .auth-shell { border-radius: 21px; }
     .login-page .auth-brand { min-height: 0; padding: 22px 22px 21px; }
@@ -323,7 +323,7 @@
     .login-page .auth-badge { margin-top: 20px; padding-top: 15px; }
 }
 @media (max-width: 360px) {
-    .main-content.login-layout { padding: 8px; }
+    .main-content.auth-layout { padding: 8px; }
     .login-page .auth-brand { padding: 19px 17px; }
     .login-page .auth-card { padding: 24px 18px 20px; }
     .login-brand-tag { font-size: .48rem; }

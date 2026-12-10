@@ -183,7 +183,7 @@
     {% endif %}
     {% endif %}
 
-    <main class="main-content {% if not current_user.is_authenticated or not current_user.has_any_permission() %}no-sidebar{% endif %}{% if request.endpoint == 'login' %} login-layout{% endif %}">
+    <main class="main-content {% if not current_user.is_authenticated or not current_user.has_any_permission() %}no-sidebar{% endif %}{% if request.endpoint in ('login', 'register') %} auth-layout{% endif %}">
         {% with messages = get_flashed_messages(with_categories=true) %}
         {% if messages %}
         <div class="flash-container">

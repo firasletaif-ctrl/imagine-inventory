@@ -1,23 +1,40 @@
 {% extends "base.html" %}
 {% block title %}Créer un compte{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="{{ url_for('static', filename='css/login.css') }}?v=2">
+{% endblock %}
 
 {% block content %}
-<div class="auth-page">
+<div class="auth-page login-page register-page">
     <div class="auth-shell">
-        <div class="auth-brand">
-            <img src="{{ url_for('static', filename='img/logo.png') }}" alt="Imagine Events Tunisia">
-            <h2>Rejoignez <span>l'équipe</span></h2>
-            <p>Créez votre compte Imagine Inventory. Un administrateur vous attribuera ensuite un rôle pour activer vos accès.</p>
-            <ul>
-                <li><span class="ui-icon" aria-hidden="true">check_circle</span> <span>Accès sécurisé par rôle et permissions</span></li>
-                <li><span class="ui-icon" aria-hidden="true">notifications</span> <span>Notifications et rappels automatiques</span></li>
-                <li><span class="ui-icon" aria-hidden="true">smartphone</span> <span>Utilisable sur mobile, tablette et ordinateur</span></li>
+        <section class="auth-brand" aria-label="Imagine Events Tunisia">
+            <div class="login-brand-top">
+                <div class="login-logo-frame">
+                    <img src="{{ url_for('static', filename='img/logo.png') }}" alt="Imagine Events Tunisia">
+                </div>
+                <span class="login-brand-tag">GESTION DU DÉPÔT</span>
+            </div>
+
+            <div class="login-brand-copy">
+                <p class="login-eyebrow">Imagine Events Tunisia</p>
+                <h2>Rejoignez l’équipe.<br><span>Organisez mieux.</span></h2>
+                <p class="login-intro">Créez votre compte pour rejoindre votre espace de travail. Un administrateur validera votre accès et vous attribuera un rôle.</p>
+            </div>
+
+            <ul class="login-benefits">
+                <li><span class="login-benefit-icon"><span class="ui-icon" aria-hidden="true">inventory_2</span></span><span>Un dépôt organisé en temps réel</span></li>
+                <li><span class="login-benefit-icon"><span class="ui-icon" aria-hidden="true">event_available</span></span><span>Une équipe prête pour chaque événement</span></li>
+                <li><span class="login-benefit-icon"><span class="ui-icon" aria-hidden="true">verified_user</span></span><span>Des accès attribués selon votre rôle</span></li>
             </ul>
-        </div>
-        <div class="auth-card">
+            <span class="login-brand-foot">L’organisation qui fait la différence.</span>
+        </section>
+
+        <section class="auth-card" aria-labelledby="register-title">
+            <div class="login-form-mark"><span class="ui-icon" aria-hidden="true">person_add</span></div>
             <div class="auth-header">
-                <h1>Créer un compte</h1>
-                <p class="auth-subtitle">Quelques secondes pour commencer</p>
+                <p class="login-form-kicker">Rejoignez votre équipe</p>
+                <h1 id="register-title">Créer un compte</h1>
+                <p class="auth-subtitle">Renseignez vos informations pour commencer.</p>
             </div>
 
             <form method="POST" class="auth-form">
@@ -31,7 +48,7 @@
                 </div>
 
                 <div class="form-group">
-                    <label for="email">Email</label>
+                    <label for="email">Adresse e-mail</label>
                     <div class="input-wrapper">
                         <span class="input-icon"><span class="ui-icon" aria-hidden="true">mail</span></span>
                         <input type="email" id="email" name="email" required
@@ -43,8 +60,15 @@
                     <label for="password">Mot de passe</label>
                     <div class="input-wrapper">
                         <span class="input-icon"><span class="ui-icon" aria-hidden="true">lock</span></span>
-                        <input type="password" id="password" name="password" required
+                        <input type="password" id="password" name="password" required minlength="6"
                                placeholder="Au moins 6 caractères" autocomplete="new-password">
+                        <button type="button" class="toggle-pw" onclick="
+                            const p = document.getElementById('password');
+                            const showing = p.type === 'password';
+                            p.type = showing ? 'text' : 'password';
+                            this.setAttribute('aria-label', showing ? 'Masquer le mot de passe' : 'Afficher le mot de passe');
+                            this.querySelector('.ui-icon').textContent = showing ? 'visibility_off' : 'visibility';
+                        " aria-label="Afficher le mot de passe"><span class="ui-icon" aria-hidden="true">visibility</span></button>
                     </div>
                 </div>
 
@@ -52,14 +76,21 @@
                     <label for="confirm_password">Confirmer le mot de passe</label>
                     <div class="input-wrapper">
                         <span class="input-icon"><span class="ui-icon" aria-hidden="true">lock</span></span>
-                        <input type="password" id="confirm_password" name="confirm_password" required
+                        <input type="password" id="confirm_password" name="confirm_password" required minlength="6"
                                placeholder="Répétez le mot de passe" autocomplete="new-password">
+                        <button type="button" class="toggle-pw" onclick="
+                            const p = document.getElementById('confirm_password');
+                            const showing = p.type === 'password';
+                            p.type = showing ? 'text' : 'password';
+                            this.setAttribute('aria-label', showing ? 'Masquer la confirmation' : 'Afficher la confirmation');
+                            this.querySelector('.ui-icon').textContent = showing ? 'visibility_off' : 'visibility';
+                        " aria-label="Afficher la confirmation"><span class="ui-icon" aria-hidden="true">visibility</span></button>
                     </div>
                 </div>
 
-                <button type="submit" class="btn btn-primary btn-full">
-                    Créer mon compte
-                    <span class="btn-arrow">→</span>
+                <button type="submit" class="btn btn-primary btn-full login-submit">
+                    <span>Créer mon compte</span>
+                    <span class="login-submit-icon"><span class="ui-icon" aria-hidden="true">arrow_forward</span></span>
                 </button>
             </form>
 
@@ -69,9 +100,10 @@
             </div>
 
             <div class="auth-badge">
-                <span><span class="ui-icon" aria-hidden="true">flag</span> Imagine Events Tunisia</span>
+                <span class="login-secure-icon"><span class="ui-icon" aria-hidden="true">admin_panel_settings</span></span>
+                Accès activé après validation admin
             </div>
-        </div>
+        </section>
     </div>
 </div>
 {% endblock %}
