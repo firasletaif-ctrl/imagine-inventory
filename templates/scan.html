@@ -146,7 +146,7 @@ body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-
         <div class="meta">{% if b.pickup_date %}<span class="ui-icon" aria-hidden="true">inventory_2</span> {{ b.pickup_date.strftime('%d/%m/%Y') }} · {% endif %}<span class="ui-icon" aria-hidden="true">schedule</span> retour {{ b.expected_return_date.strftime('%d/%m/%Y') }}{% if b.event_name %} · <span class="ui-icon" aria-hidden="true">gps_fixed</span> {{ b.event_name }}{% endif %}</div>
       </div>
       {% if b.user_id == current_user.id or has_perm('manage_users') %}
-      <button class="rbtn" onclick='openReturn({{ b.id }}, {{ b.quantity }}, "{{ b.user.full_name | e }}")'>Retourner</button>
+      <button class="rbtn" data-bid="{{ b.id }}" data-qty="{{ b.quantity }}" data-user="{{ b.user.full_name if b.user else '?' }}" onclick="openReturn(this.dataset.bid,+this.dataset.qty,this.dataset.user)">Retourner</button>
       {% endif %}
     </div>
     {% endfor %}
@@ -164,6 +164,7 @@ body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-
   <div class="modal">
     <h2><span class="ui-icon" aria-hidden="true">outbox</span> Emprunter : {{ eq.name }} <button class="x" onclick="closeM('borrowModal')"><span class="ui-icon" aria-hidden="true">close</span></button></h2>
     <form method="POST" action="{{ url_for('borrow_equipment', eid=eq.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <div class="fg">
         <label>Quantité (max {{ eq.available_quantity }})</label>
         <input type="number" name="quantity" value="1" min="1" max="{{ eq.available_quantity }}" required>
@@ -196,6 +197,7 @@ body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-
   <div class="modal">
     <h2><span class="ui-icon" aria-hidden="true">check_circle</span> Retourner <button class="x" onclick="closeM('returnModal')"><span class="ui-icon" aria-hidden="true">close</span></button></h2>
     <form id="returnForm" method="POST" action="">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <p id="returnInfo" style="font-size:.9rem;color:#475569;margin-bottom:1rem;line-height:1.6"></p>
       <div class="fg">
         <label><span class="ui-icon" aria-hidden="true">build</span> Quantité en réparation (0 si tout est propre)</label>
@@ -214,6 +216,7 @@ body{font-family:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',Arial,sans-
   <div class="modal">
     <h2><span class="ui-icon" aria-hidden="true">build</span> Signaler en réparation <button class="x" onclick="closeM('repairModal')"><span class="ui-icon" aria-hidden="true">close</span></button></h2>
     <form method="POST" action="{{ url_for('report_repair', eid=eq.id) }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <p style="font-size:.9rem;color:#475569;margin-bottom:1rem">
         <strong>{{ eq.name }}</strong> — {{ eq.total_quantity - (eq.in_repair or 0) }} unité(s) hors réparation.
       </p>
@@ -235,7 +238,10 @@ function closeM(id){document.getElementById(id).classList.remove('open')}
 function openBorrow(){openM('borrowModal')}
 function openRepair(){openM('repairModal')}
 function openReturn(bid, qty, user){
-  document.getElementById('returnInfo').innerHTML = 'Emprunt de <strong>'+qty+'x</strong> par <strong>'+user+'</strong>.';
+  var info = document.getElementById('returnInfo');
+  info.textContent = '';
+  info.append('Emprunt de ', Object.assign(document.createElement('strong'), {textContent: qty + 'x'}),
+              ' par ', Object.assign(document.createElement('strong'), {textContent: user}), '.');
   document.getElementById('repairQty').max = qty;
   document.getElementById('returnForm').action = '/return/' + bid;
   openM('returnModal');

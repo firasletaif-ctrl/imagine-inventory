@@ -105,7 +105,7 @@ Restart=always
 RestartSec=5
 
 [Install]
-WantedBy=multi-user.service
+WantedBy=multi-user.target
 SVC
 systemctl daemon-reload
 systemctl enable imagine-inventory

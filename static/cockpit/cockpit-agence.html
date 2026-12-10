@@ -952,13 +952,16 @@ function postHeight(){
   if(window.parent === window) return;
   try {
     setTimeout(()=>{
-      window.parent.postMessage({type:'cockpit-height', height: Math.ceil(document.documentElement.scrollHeight)}, '*');
+      window.parent.postMessage({type:'cockpit-height', height: Math.ceil(document.documentElement.scrollHeight)}, location.origin);
     }, 80);
   } catch(e){}
 }
 window.addEventListener('resize', postHeight);
 window.addEventListener('message', e => {
-  if(e.data && e.data.type === 'cockpit-set'){ state.leads = e.data.leads || state.leads; store.set('leads', state.leads); route(); }
+  if (e.origin !== location.origin) return;
+  if (e.data && e.data.type === 'cockpit-set' && Array.isArray(e.data.leads)) {
+    state.leads = e.data.leads; store.set('leads', state.leads); route();
+  }
 });
 window.addEventListener('hashchange', route);
 

@@ -12,7 +12,9 @@ services:
           name: imagine-events-db
           property: connectionString
       - key: PYTHON_VERSION
-        value: 3.11.0
+        value: 3.12.7
+      - key: COOKIE_SECURE
+        value: "1"
 
 databases:
   - name: imagine-events-db

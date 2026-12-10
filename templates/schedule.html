@@ -927,24 +927,33 @@ function filterHotelsEdit(query) {
 
 function buildDropdown(dd, query, which) {
     var results = [];
-    var inputId = (which === 'create') ? 'locSearch' : 'eeLocSearch';
-    if (query.trim()) {
-        var q = query.toLowerCase().trim();
-        results = HOTELS.filter(function(h) { return h.toLowerCase().indexOf(q) >= 0; }).slice(0, 8);
-        if (results.length === 0 || results[0].toLowerCase() !== q) results.push('__CUSTOM__');
+    var q = (query || '').trim();
+    if (q) {
+        var ql = q.toLowerCase();
+        results = HOTELS.filter(function(h) { return h.toLowerCase().indexOf(ql) >= 0; }).slice(0, 8);
+        if (results.length === 0 || results[0].toLowerCase() !== ql) results.push('__CUSTOM__');
     } else {
         results = HOTELS.slice(0, 8);
         results.push('__CUSTOM__');
     }
-    var html = '';
+    dd.innerHTML = '';
     results.forEach(function(h) {
+        var opt = document.createElement('div');
+        var icon = document.createElement('span');
+        icon.className = 'ui-icon';
         if (h === '__CUSTOM__') {
-            html += '<div class="hotel-option custom" onclick="selectHotel(\'' + which + '\',document.getElementById(\'' + inputId + '\').value.trim())"><span class="ui-icon">edit</span> Utiliser « ' + query.trim() + ' » (lieu personnalise)</div>';
+            opt.className = 'hotel-option custom';
+            icon.textContent = 'edit';
+            opt.append(icon, ' Utiliser « ' + q + ' » (lieu personnalisé)');
+            opt.addEventListener('click', function() { selectHotel(which, q); });
         } else {
-            html += '<div class="hotel-option" onclick="selectHotel(\'' + which + '\',\'' + h.replace(/'/g,"\\'") + '\')"><span class="ui-icon">hotel</span> ' + h + '</div>';
+            opt.className = 'hotel-option';
+            icon.textContent = 'hotel';
+            opt.append(icon, ' ' + h);
+            opt.addEventListener('click', function() { selectHotel(which, h); });
         }
+        dd.appendChild(opt);
     });
-    dd.innerHTML = html;
     dd.classList.add('show');
 }
 

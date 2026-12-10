@@ -29,7 +29,7 @@
                 <td>
                     <button class="btn btn-sm btn-secondary edit-user-btn" data-user='{"id":{{ u.id }},"name":{{ u.full_name|tojson }},"email":{{ u.email|tojson }},"role_id":{{ u.role_id or 0 }}}'><span class="ui-icon" aria-hidden="true">edit</span></button>
                     {% if u.id != current_user.id %}
-                    <form method="POST" action="{{ url_for('delete_user',uid=u.id) }}" style="display:inline" onsubmit="return confirm('Supprimer {{ u.full_name|replace("'","\\'") }} ?')"><button class="btn btn-sm btn-danger"><span class="ui-icon" aria-hidden="true">delete</span></button></form>
+                    <form method="POST" action="{{ url_for('delete_user',uid=u.id) }}" style="display:inline" data-msg="Supprimer {{ u.full_name }} ?" onsubmit="return confirm(this.dataset.msg)"><button class="btn btn-sm btn-danger"><span class="ui-icon" aria-hidden="true">delete</span></button></form>
                     {% endif %}
                 </td>
             </tr>{% endfor %}

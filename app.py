@@ -1,6 +1,9 @@
 """Imagine Inventory v2 — Imagine Events Tunisia
 Gestion de depot + Emploi du temps + Export + Notifications"""
-import os, uuid, json, io, hashlib, random
+import os, uuid, json, io, hashlib, random, secrets
+from urllib.parse import urlparse
+from werkzeug.middleware.proxy_fix import ProxyFix
+from flask_wtf.csrf import CSRFProtect, CSRFError
 from datetime import datetime, date, timedelta, timezone
 from functools import wraps
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -18,10 +21,20 @@ from openpyxl.utils import get_column_letter
 # ── Heure Tunis ──
 TUNISIA_TZ = timezone(timedelta(hours=1))
 def tunisia_now(): return datetime.now(TUNISIA_TZ)
+def today_tn(): return tunisia_now().date()
 
 # ── Config ──
 app = Flask(__name__)
-app.secret_key = os.environ.get('SECRET_KEY', 'imagine-events-tunisia-secret-2026')
+# Reverse proxy Render / Nginx : reconnait HTTPS et les infos de requete transferees.
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
+_secret = os.environ.get('SECRET_KEY', '').strip()
+if not _secret:
+    if os.environ.get('FLASK_DEBUG') == '1':
+        _secret = 'dev-only-' + hashlib.sha256(os.getcwd().encode()).hexdigest()
+        print('[CONFIG] SECRET_KEY absente : cle de DEVELOPPEMENT utilisee (jamais en production).')
+    else:
+        raise RuntimeError('SECRET_KEY manquante : definis la variable d environnement SECRET_KEY.')
+app.secret_key = _secret
 # ── Cle du flux ICS (synchronisation Google/Apple/Outlook).
 #    Derivee de SECRET_KEY : stable, unique par installation, pas de base de donnees. ──
 ICS_KEY = hashlib.sha256((app.secret_key + ':ics-feed').encode('utf-8')).hexdigest()[:16]
@@ -52,51 +65,23 @@ app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
 }
 app.config['UPLOAD_FOLDER'] = os.path.join(os.path.dirname(__file__), 'uploads')
 app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
-# ── Cookies de session : aperçu intégré (iframe) + HTTPS ──
-# Sans SameSite=None + Secure, les navigateurs modernes bloquent le cookie
-# de session dans l'aperçu intégré (cross-site) : la connexion semble
-# réussir puis reboucle sur /login (« reste sur la même page »).
-# HTTPS (aperçu proxy + production Render) : SameSite=None + Secure.
-# HTTP local (dev localhost / réseau local) : comportement par défaut.
-from flask.sessions import SecureCookieSessionInterface
-class _CrossSiteSessionInterface(SecureCookieSessionInterface):
-    def _is_https(self):
-        try:
-            if request.is_secure:
-                return True
-            if (request.headers.get('X-Forwarded-Proto') or '').lower() == 'https':
-                return True
-            if (request.headers.get('X-Forwarded-Ssl') or '').lower() == 'on':
-                return True
-            if 'proto=https' in (request.headers.get('Forwarded') or '').lower():
-                return True
-        except Exception:
-            pass
-        return False
-    def get_cookie_samesite(self, app):
-        return 'None' if self._is_https() else app.config.get('SESSION_COOKIE_SAMESITE')
-    def get_cookie_secure(self, app):
-        return True if self._is_https() else app.config.get('SESSION_COOKIE_SECURE', False)
-app.session_interface = _CrossSiteSessionInterface()
+# ── Cookies : SameSite=Lax et Secure en production HTTPS ──
+_secure_cookies = os.environ.get('COOKIE_SECURE', '1') == '1'
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    SESSION_COOKIE_SECURE=_secure_cookies,
+    REMEMBER_COOKIE_HTTPONLY=True,
+    REMEMBER_COOKIE_SAMESITE='Lax',
+    REMEMBER_COOKIE_SECURE=_secure_cookies,
+    REMEMBER_COOKIE_DURATION=timedelta(days=30),
+    WTF_CSRF_TIME_LIMIT=None,
+)
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'gif', 'webp'}
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 db = SQLAlchemy(app)
-
-class _CrossSiteLoginManager(LoginManager):
-    """Aligne aussi le cookie « se souvenir de moi » avec HTTPS/cross-site."""
-    def _set_cookie(self, response):
-        https = app.session_interface._is_https()
-        secure_before = app.config.get('REMEMBER_COOKIE_SECURE', False)
-        samesite_before = app.config.get('REMEMBER_COOKIE_SAMESITE')
-        app.config['REMEMBER_COOKIE_SECURE'] = https
-        app.config['REMEMBER_COOKIE_SAMESITE'] = 'None' if https else None
-        try:
-            super()._set_cookie(response)
-        finally:
-            app.config['REMEMBER_COOKIE_SECURE'] = secure_before
-            app.config['REMEMBER_COOKIE_SAMESITE'] = samesite_before
-
-login_manager = _CrossSiteLoginManager(app)
+csrf = CSRFProtect(app)
+login_manager = LoginManager(app)
 login_manager.login_view = 'login'
 login_manager.login_message = 'Veuillez vous connecter.'
 
@@ -421,6 +406,7 @@ class MaterialOrder(db.Model):
     created_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
     created_at = db.Column(db.DateTime, default=tunisia_now)
     updated_at = db.Column(db.DateTime, default=tunisia_now, onupdate=tunisia_now)
+    creator = db.relationship('User', foreign_keys=[created_by])
 
 # ── PWA: parametres de l'application (cles VAPID pour push) ──
 class AppSetting(db.Model):
@@ -578,6 +564,37 @@ def has_perm(*perms):
         return False
     return any(current_user.has_permission(p) for p in perms)
 
+@app.context_processor
+def inject_csrf():
+    from flask_wtf.csrf import generate_csrf
+    return {'csrf_token': generate_csrf}
+
+@app.after_request
+def security_headers(resp):
+    resp.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    resp.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+    resp.headers.setdefault('Permissions-Policy', 'camera=(self), geolocation=(self), microphone=()')
+    return resp
+
+def safe_redirect_target(target, default):
+    """N'autorise que les chemins internes et bloque les redirections ouvertes."""
+    if not target or not isinstance(target, str):
+        return default
+    if not target.startswith('/') or target.startswith('//') or '\\' in target:
+        return default
+    if urlparse(target).netloc:
+        return default
+    return target
+
+@app.errorhandler(CSRFError)
+def handle_csrf_error(e):
+    if request.headers.get('Sec-Fetch-Mode') == 'cors' or request.is_json:
+        return jsonify({'ok': False, 'error': 'Session expirée : recharge la page.'}), 400
+    flash('Session expirée ou formulaire invalide. Recharge la page et réessaie.', 'error')
+    back = safe_redirect_target(urlparse(request.referrer or '').path, url_for('dashboard'))
+    return redirect(back)
+
 def allowed_file(fn): return '.' in fn and fn.rsplit('.',1)[1].lower() in ALLOWED_EXTENSIONS
 
 def save_uploaded_image(file):
@@ -639,7 +656,7 @@ def borrow_out_on(b, d):
         return False
     if d < start:
         return False
-    if d <= date.today():
+    if d <= today_tn():
         return True
     return d <= end
 
@@ -679,7 +696,7 @@ def min_availability_range(eq, start, end, max_days=120):
 def update_availability(eq_id):
     eq = db.session.get(Equipment, eq_id)
     if eq:
-        eq.available_quantity = availability_on_date(eq, date.today()); db.session.commit()
+        eq.available_quantity = availability_on_date(eq, today_tn()); db.session.commit()
 
 
 def is_pending_user():
@@ -702,7 +719,7 @@ def daily_db_snapshot():
             return
         bdir = os.path.join(base, 'backups')
         os.makedirs(bdir, exist_ok=True)
-        today_s = date.today().strftime('%Y%m%d')
+        today_s = today_tn().strftime('%Y%m%d')
         plain = os.path.join(bdir, f'inventory_{today_s}.db')
         gz = plain + '.gz'
         if os.path.exists(gz):
@@ -854,6 +871,8 @@ def _site_base():
 
 def email_template(title, greeting, content, action_link='', action_text=''):
     """Template HTML pour les emails Imagine Events"""
+    title, greeting, content = escape(title), escape(greeting), escape(content)
+    action_link, action_text = escape(action_link), escape(action_text)
     action_btn = f'<a href="{action_link}" style="display:inline-block;background:#C41E3A;color:white;padding:12px 30px;border-radius:6px;text-decoration:none;font-weight:bold;margin:15px 0;font-size:14px">{action_text}</a>' if action_link else ''
     _site = _site_base()
     _logo_html = (f'<img src="{_site}/static/img/logo-chip.png" width="230" alt="Imagine Events Tunisia" style="display:block;margin:0 auto;background:#ffffff;padding:8px 14px;border-radius:10px">'
@@ -901,7 +920,7 @@ def check_due_alerts():
     (silencieux, ne bloque jamais la page) :
     - ⏰ J-3 / J-1 avant un evenement -> aux membres assignes (1x par rappel)
     - ⚠️ Emprunts en retard -> a l'emprunteur (1x par jour)"""
-    today = date.today()
+    today = today_tn()
     try:
         # ── Rappels evenements J-3 et J-1 ──
         upcoming = Event.query.filter(Event.event_date >= today,
@@ -964,7 +983,7 @@ def check_due_alerts():
 def run_daily_tasks():
     """Lance les taches automatiques du jour (idempotent : 2 fois dans la
     meme journee = pas de double emploi). Retourne un rapport (dict)."""
-    today = date.today()
+    today = today_tn()
     report = {}
     try:
         daily_db_snapshot()
@@ -1007,7 +1026,7 @@ def ping():
     Render eveillee (le ping arrive toutes les 5 min de 07h a 01h).
     Au 1er ping de la journee, lance aussi les taches du matin
     (sauvegarde + inventaire + rappels) — idempotent, aucun effet ensuite."""
-    today_s = date.today().strftime('%Y-%m-%d')
+    today_s = today_tn().strftime('%Y-%m-%d')
     try:
         import time as _time
         set_app_setting('last_ping_ts', str(int(_time.time())))
@@ -1140,7 +1159,7 @@ def login():
             login_user(user, remember=True)
             db.session.add(ActivityLog(user_id=user.id, action='login', description=f'Connexion de {user.full_name}')); db.session.commit()
             flash(f'Bienvenue {user.full_name} !', 'success')
-            return redirect(request.args.get('next') or url_for('dashboard'))
+            return redirect(safe_redirect_target(request.args.get('next'), url_for('dashboard')))
         log_action('failed_login', f'Tentative echouee pour {email}'); flash('Email ou mot de passe incorrect.', 'error')
     return render_template('login.html')
 
@@ -1199,7 +1218,10 @@ def _check_keepalive_health():
         age_h = (_time.time() - int(last_ts)) / 3600 if last_ts else 999
         if age_h > 2:
             set_app_setting('keepalive_alert_date', today_s)
-            send_email('firasletaif@gmail.com',
+            alert_to = os.environ.get('ALERT_EMAIL', '').strip()
+            if not alert_to:
+                return
+            send_email(alert_to,
                        '⚠️ Keep-alive Imagine Inventory : pinger silencieux',
                        '<p>Depuis plus de <strong>2 heures</strong>, le pinger automatique '
                        '(cron-job.org) ne s\'est plus manifeste sur le site entre 7h et 1h.</p>'
@@ -1222,21 +1244,25 @@ def dashboard():
     _check_keepalive_health()  # sentinelle : alerte si le pinger est silencieux
     q = Equipment.query
     if search: q = q.filter(db.or_(Equipment.name.ilike(f'%{search}%'),Equipment.description.ilike(f'%{search}%'),Equipment.reference.ilike(f'%{search}%'),Equipment.specifications.ilike(f'%{search}%'),Equipment.location.ilike(f'%{search}%')))
-    if cat_filter: q = q.filter_by(category_id=int(cat_filter))
+    if cat_filter:
+        try:
+            q = q.filter_by(category_id=int(cat_filter))
+        except (TypeError, ValueError):
+            cat_filter = ''
     eqs = q.order_by(Equipment.name).all(); cats = Category.query.order_by(Category.name).all()
     ab = Borrow.query.filter(Borrow.status.in_(['active','late'])).order_by(Borrow.expected_return_date).all()
-    today = date.today()
+    today = today_tn()
     for b in ab:
         if b.status == 'active' and b.expected_return_date < today: b.status = 'late'
     db.session.commit()
     eq_json = json.dumps([{'id':e.id,'name':e.name,'available_quantity':e.available_quantity} for e in Equipment.query.all()])
     is_pending = not current_user.has_any_permission()
-    upcoming_events = Event.query.filter(Event.end_date >= date.today()).order_by(Event.event_date, Event.start_time).all()
+    upcoming_events = Event.query.filter(Event.end_date >= today_tn()).order_by(Event.event_date, Event.start_time).all()
     repair_count = Equipment.query.filter(Equipment.in_repair > 0).count()
     # Inventaire du jour (genere la liste si pas encore faite aujourd'hui)
-    inv_today = [] if is_pending else generate_daily_checks(date.today())
+    inv_today = [] if is_pending else generate_daily_checks(today_tn())
     inv_done = sum(1 for c in inv_today if c.status == 'verified')
-    return render_template('dashboard.html', equipment=eqs, categories=cats, active_borrows=ab, search=search, cat_filter=cat_filter, all_count=Equipment.query.count(), available_count=Equipment.query.filter(Equipment.available_quantity>0).count(), late_count=Borrow.query.filter_by(status='late').count(), repair_count=repair_count, equipment_json=eq_json, today=today, is_pending=is_pending, upcoming_events=upcoming_events, inv_today=inv_today, inv_done=inv_done)
+    return render_template('dashboard.html', equipment=eqs, categories=cats, active_borrows=ab, search=search, cat_filter=cat_filter, category_filter=cat_filter, all_count=Equipment.query.count(), available_count=Equipment.query.filter(Equipment.available_quantity>0).count(), late_count=Borrow.query.filter_by(status='late').count(), repair_count=repair_count, equipment_json=eq_json, today=today, is_pending=is_pending, upcoming_events=upcoming_events, inv_today=inv_today, inv_done=inv_done)
 
 @app.route('/scan/<int:eid>')
 @login_required
@@ -1249,8 +1275,8 @@ def scan_page(eid):
     if not eq: flash('Introuvable.','error'); return redirect(url_for('dashboard'))
     borrows = Borrow.query.filter_by(equipment_id=eid).order_by(Borrow.borrow_date.desc()).all()
     active_borrows = [b for b in borrows if b.status in ('active', 'late')]
-    upcoming_events = Event.query.filter(Event.end_date >= date.today()).order_by(Event.event_date, Event.start_time).all()
-    return render_template('scan.html', eq=eq, active_borrows=active_borrows, upcoming_events=upcoming_events, today=date.today())
+    upcoming_events = Event.query.filter(Event.end_date >= today_tn()).order_by(Event.event_date, Event.start_time).all()
+    return render_template('scan.html', eq=eq, active_borrows=active_borrows, upcoming_events=upcoming_events, today=today_tn())
 
 
 @app.route('/equipment/<int:eid>')
@@ -1261,7 +1287,7 @@ def equipment_detail(eid):
     if not eq: flash('Introuvable.','error'); return redirect(url_for('dashboard'))
     borrows = Borrow.query.filter_by(equipment_id=eid).order_by(Borrow.borrow_date.desc()).all()
     active_borrows = [b for b in borrows if b.status in ('active', 'late')]
-    upcoming_events = Event.query.filter(Event.end_date >= date.today()).order_by(Event.event_date, Event.start_time).all()
+    upcoming_events = Event.query.filter(Event.end_date >= today_tn()).order_by(Event.event_date, Event.start_time).all()
     # ── Donnees du calendrier de disponibilite (emprunts en cours / en retard) ──
     cal_borrows = []
     for b in Borrow.query.filter_by(equipment_id=eid).filter(Borrow.status.in_(['active', 'late'])).order_by(Borrow.pickup_date, Borrow.id).all():
@@ -1280,14 +1306,14 @@ def equipment_detail(eid):
             'status': b.status,
             'event': b.event_name or ''
         })
-    return render_template('equipment_detail.html', eq=eq, borrows=borrows, active_borrows=active_borrows, today=date.today(), upcoming_events=upcoming_events, cal_borrows=cal_borrows, cal_borrows_json=json.dumps(cal_borrows), today_str=date.today().strftime('%Y-%m-%d'))
+    return render_template('equipment_detail.html', eq=eq, borrows=borrows, active_borrows=active_borrows, today=today_tn(), upcoming_events=upcoming_events, cal_borrows=cal_borrows, cal_borrows_json=json.dumps(cal_borrows), today_str=today_tn().strftime('%Y-%m-%d'))
 
 # ═══════════ N E W :  I N V E N T A I R E   P E R M A N E N T ═══════════
 @app.route('/inventory')
 @login_required
 def inventory_page():
     if is_pending_user(): flash('Votre compte est en attente de validation.','error'); return redirect(url_for('dashboard'))
-    today = date.today()
+    today = today_tn()
     todays = generate_daily_checks(today)
     done_today = sum(1 for c in todays if c.status == 'verified')
     # Historique des 14 derniers jours (5 par jour max)
@@ -1338,7 +1364,7 @@ def confirm_inventory_check(cid):
 @permission_required_any('inventory_generate', 'manage_equipment')
 def regenerate_inventory():
     """Nouveau tirage manuel du jour (remplace la liste en cours)."""
-    today = date.today()
+    today = today_tn()
     InventoryCheck.query.filter_by(check_date=today).delete()
     db.session.commit()
     generate_daily_checks(today)
@@ -1352,7 +1378,7 @@ def regenerate_inventory():
 def clear_inventory_history():
     if not current_user.check_password(request.form.get('password', '')):
         flash('Mot de passe incorrect.','error'); return redirect(url_for('inventory_page'))
-    today = date.today()
+    today = today_tn()
     count = InventoryCheck.query.filter(InventoryCheck.check_date < today).delete(synchronize_session='fetch')
     db.session.commit()
     log_action('inventory_clear_history', f'Historique inventaire efface ({count} entrees)')
@@ -1365,16 +1391,20 @@ def clear_inventory_history():
 def borrow_equipment(eid):
     eq = db.session.get(Equipment, eid)
     if not eq: flash('Introuvable.','error'); return redirect(url_for('dashboard'))
-    qty = int(request.form.get('quantity',1)); rd = request.form.get('return_date','')
+    try:
+        qty = int(request.form.get('quantity', 1) or 1)
+    except (TypeError, ValueError):
+        flash('Quantite invalide.', 'error'); return redirect(url_for('dashboard'))
+    rd = request.form.get('return_date', '')
     try: return_date = datetime.strptime(rd,'%Y-%m-%d').date()
     except: flash('Date invalide.','error'); return redirect(url_for('dashboard'))
-    if return_date < date.today(): flash('Date dans le passe.','error'); return redirect(url_for('dashboard'))
+    if return_date < today_tn(): flash('Date dans le passe.','error'); return redirect(url_for('dashboard'))
     # ── Date de prise du materiel (optionnelle, defaut = aujourd'hui) ──
     pd = request.form.get('pickup_date','')
     try:
-        pickup_date = datetime.strptime(pd,'%Y-%m-%d').date() if pd else date.today()
+        pickup_date = datetime.strptime(pd,'%Y-%m-%d').date() if pd else today_tn()
     except (TypeError, ValueError):
-        pickup_date = date.today()
+        pickup_date = today_tn()
     if return_date < pickup_date:
         flash('La date de retour doit etre apres la date de prise.','error'); return redirect(url_for('dashboard'))
     # ── Quantite : verifiee sur TOUTE la periode [prise, retour] ──
@@ -1474,7 +1504,7 @@ def report_repair(eid):
 def borrows_page():
     if is_pending_user(): flash('Votre compte est en attente de validation.','error'); return redirect(url_for('dashboard'))
     active = Borrow.query.filter(Borrow.status.in_(['active','late'])).order_by(Borrow.expected_return_date).all()
-    events = Event.query.filter(Event.end_date >= date.today()).order_by(Event.event_date, Event.start_time).all()
+    events = Event.query.filter(Event.end_date >= today_tn()).order_by(Event.event_date, Event.start_time).all()
     # Grouper par evenement
     by_event = {}   # event_id -> {'event': evt, 'borrows': [...]}
     no_event = []
@@ -1484,7 +1514,7 @@ def borrows_page():
             grp['borrows'].append(b)
         else:
             no_event.append(b)
-    return render_template('borrows.html', by_event=by_event, no_event=no_event, events=events, today=date.today(), active_count=len(active))
+    return render_template('borrows.html', by_event=by_event, no_event=no_event, events=events, today=today_tn(), active_count=len(active))
 
 # ═══════ R E P A R A T I O N S ═══════
 @app.route('/repairs')
@@ -1493,7 +1523,7 @@ def repairs_page():
     if is_pending_user(): flash('Votre compte est en attente de validation.','error'); return redirect(url_for('dashboard'))
     repair_list = Equipment.query.filter(Equipment.in_repair > 0).order_by(Equipment.name).all()
     total_repair = sum((e.in_repair or 0) for e in repair_list)
-    return render_template('repairs.html', repair_list=repair_list, total_repair=total_repair, today=date.today())
+    return render_template('repairs.html', repair_list=repair_list, total_repair=total_repair, today=today_tn())
 
 @app.route('/borrows/<int:bid>/assign-event', methods=['POST'])
 @permission_required_any('assign_borrow_event', 'borrow_equipment', 'manage_schedule')
@@ -1702,8 +1732,8 @@ def create_user():
     pw = request.form.get('password',''); rid = request.form.get('role_id')
     try: rid = int(rid) if rid else None
     except: rid = None
-    if not email or not name or not pw: flash('Tous les champs requis.','error'); return render_template('register.html')
-    elif len(pw) < 6: flash('6 caracteres minimum.','error'); return render_template('register.html')
+    if not email or not name or not pw: flash('Tous les champs requis.','error'); return redirect(url_for('manage_users'))
+    elif len(pw) < 6: flash('6 caracteres minimum.','error'); return redirect(url_for('manage_users'))
     elif User.query.filter_by(email=email).first(): flash('Email deja utilise.','error')
     else:
         u = User(email=email, full_name=name); u.set_password(pw)
@@ -1740,18 +1770,44 @@ def edit_user(uid):
 @permission_required('manage_users')
 def delete_user(uid):
     u = db.session.get(User, uid)
-    if not u: flash('Introuvable.','error')
-    elif u.id == current_user.id: flash('Impossible de se supprimer.','error')
-    elif Borrow.query.filter_by(user_id=uid).filter(Borrow.status.in_(['active','late'])).first(): flash(f'{u.full_name} a des emprunts en cours.','error')
-    else:
-        # Nettoyer toutes les tables qui referencent cet utilisateur
-        ActivityLog.query.filter_by(user_id=uid).delete()
-        Notification.query.filter_by(user_id=uid).delete()
-        EventAssignment.query.filter_by(user_id=uid).delete()
-        Borrow.query.filter_by(user_id=uid).update({Borrow.user_id: None})
-        Event.query.filter_by(created_by=uid).update({Event.created_by: None})
-        db.session.delete(u); db.session.commit()
-        log_action('delete_user', f'Suppression du compte de {u.full_name}'); flash(f'{u.full_name} supprime.','info')
+    if not u:
+        flash('Introuvable.', 'error'); return redirect(url_for('manage_users'))
+    if u.id == current_user.id:
+        flash('Impossible de se supprimer.', 'error'); return redirect(url_for('manage_users'))
+    if Borrow.query.filter_by(user_id=uid).first():
+        flash(f"{u.full_name} a un historique d'emprunts : le supprimer effacerait la traçabilité. "
+              "Passe plutôt son rôle sur « En attente » pour bloquer son accès.", 'error')
+        return redirect(url_for('manage_users'))
+    name = u.full_name
+    try:
+        def _null(model, col):
+            model.query.filter(col == uid).update({col: None}, synchronize_session=False)
+        _null(ActivityLog, ActivityLog.user_id)
+        _null(Event, Event.created_by)
+        _null(EventTask, EventTask.assigned_to)
+        _null(EventTask, EventTask.completed_by)
+        _null(EventTask, EventTask.created_by)
+        _null(TransportCheck, TransportCheck.checked_by)
+        _null(TransportProof, TransportProof.created_by)
+        _null(InventoryCheck, InventoryCheck.verified_by)
+        _null(MaterialOrder, MaterialOrder.created_by)
+        _null(EquipmentKit, EquipmentKit.created_by)
+        _null(EventKit, EventKit.created_by)
+        _null(EventKit, EventKit.confirmed_by)
+        _null(CockpitState, CockpitState.updated_by)
+        Notification.query.filter_by(user_id=uid).delete(synchronize_session=False)
+        EventAssignment.query.filter_by(user_id=uid).delete(synchronize_session=False)
+        PushSubscription.query.filter_by(user_id=uid).delete(synchronize_session=False)
+        TransportTracker.query.filter_by(user_id=uid).delete(synchronize_session=False)
+        db.session.delete(u)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f'[DELETE USER] {type(e).__name__}: {str(e)[:200]}')
+        flash('Suppression impossible (données liées). Passe son rôle sur « En attente ».', 'error')
+        return redirect(url_for('manage_users'))
+    log_action('delete_user', f'Suppression du compte de {name}')
+    flash(f'{name} supprimé.', 'info')
     return redirect(url_for('manage_users'))
 
 # ═══════ R O L E S ═══════
@@ -2274,7 +2330,7 @@ def delete_category(cid):
 def schedule():
     if is_pending_user(): flash('Votre compte est en attente de validation.','error'); return redirect(url_for('dashboard'))
     """Main calendar/schedule view"""
-    past = Event.query.filter(Event.end_date < date.today()).order_by(Event.event_date.desc()).limit(20).all()
+    past = Event.query.filter(Event.end_date < today_tn()).order_by(Event.event_date.desc()).limit(20).all()
     # Tous les evenements (passes + a venir) pour le calendrier mensuel
     all_events = Event.query.order_by(Event.event_date, Event.start_time).all()
     events_json = json.dumps([
@@ -2329,7 +2385,7 @@ def calendar_ics():
     Param ?dl=1 : telechargement du fichier .ics a la main."""
     if request.args.get('key') != ICS_KEY:
         return 'Cle de souscription invalide.', 403
-    today = date.today()
+    today = today_tn()
     horizon = today + timedelta(days=92)
     events = Event.query.filter(Event.end_date >= today, Event.event_date <= horizon).order_by(Event.event_date, Event.start_time).all()
     dtstamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')
@@ -2481,8 +2537,8 @@ def delete_event(evid):
 @app.route('/schedule/clear-past', methods=['POST'])
 @permission_required_any('schedule_clear', 'manage_schedule')
 def clear_past_events():
-    count = Event.query.filter(Event.end_date < date.today()).count()
-    past_ids = [e.id for e in Event.query.filter(Event.end_date < date.today()).all()]
+    count = Event.query.filter(Event.end_date < today_tn()).count()
+    past_ids = [e.id for e in Event.query.filter(Event.end_date < today_tn()).all()]
     if past_ids:
         event_kit_ids = [row[0] for row in db.session.query(EventKit.id).filter(EventKit.event_id.in_(past_ids)).all()]
         if event_kit_ids:
@@ -4125,10 +4181,10 @@ def ai_confirm_borrow(evid):
         return jsonify({'ok': False, 'error': 'Matériel introuvable.'}), 400
     if qty < 1 or qty > 999:
         return jsonify({'ok': False, 'error': 'Quantité invalide.'}), 400
-    pickup = evt.event_date if evt.event_date >= date.today() else date.today()
+    pickup = evt.event_date if evt.event_date >= today_tn() else today_tn()
     rd = evt.date_end() + timedelta(days=1)
-    if rd < date.today():
-        rd = date.today()
+    if rd < today_tn():
+        rd = today_tn()
     min_avail = min_availability_range(eq, pickup, rd)
     if qty > min_avail:
         return jsonify({'ok': False, 'error': f"Stock insuffisant : il ne reste que {min_avail} disponible(s) du {pickup.strftime('%d/%m')} au {rd.strftime('%d/%m')}."}), 400
@@ -4162,7 +4218,7 @@ def notifications():
 def mark_read(nid):
     n = Notification.query.filter_by(id=nid, user_id=current_user.id).first()
     if n: n.read = True; db.session.commit()
-    return redirect(request.form.get('redirect','/notifications'))
+    return redirect(safe_redirect_target(request.form.get('redirect'), url_for('notifications')))
 
 @app.route('/notifications/read-all', methods=['POST'])
 @login_required
@@ -4334,7 +4390,7 @@ def full_backup():
     buf.seek(0)
     log_action('full_backup', f'Sauvegarde complete telechargee par {current_user.full_name}')
     return send_file(buf, mimetype='application/zip', as_attachment=True,
-                     download_name=f'imagine_backup_{date.today().strftime("%Y%m%d")}.zip')
+                     download_name=f'imagine_backup_{today_tn().strftime("%Y%m%d")}.zip')
 
 
 @app.route('/admin/cron')
@@ -4380,7 +4436,7 @@ def export_photos_zip():
             if os.path.isfile(fpath) and not ImageBlob.query.filter_by(filename=fn).first():
                 zf.write(fpath, fn)
     buf.seek(0)
-    return send_file(buf, mimetype='application/zip', as_attachment=True, download_name=f'photos_imagine_{date.today().strftime("%Y%m%d")}.zip')
+    return send_file(buf, mimetype='application/zip', as_attachment=True, download_name=f'photos_imagine_{today_tn().strftime("%Y%m%d")}.zip')
 
 
 @app.route('/admin/photos/save-to-db', methods=['POST'])
@@ -4457,7 +4513,7 @@ def export_excel():
     # Title
     ws.merge_cells('A1:I1'); ws['A1'] = 'IMAGINE EVENTS TUNISIA - Inventaire du Depot'
     ws['A1'].font = Font(name='Arial', bold=True, size=14, color='0B1D3A'); ws['A1'].alignment = Alignment(horizontal='center')
-    ws.merge_cells('A2:I2'); ws['A2'] = f'Exporte le {date.today().strftime("%d/%m/%Y")}'
+    ws.merge_cells('A2:I2'); ws['A2'] = f'Exporte le {today_tn().strftime("%d/%m/%Y")}'
     ws['A2'].font = Font(name='Arial', size=9, color='64748B'); ws['A2'].alignment = Alignment(horizontal='center')
     ws.append([])  # blank row
     # Headers
@@ -4485,7 +4541,7 @@ def export_excel():
     for i, w in enumerate(widths, 1): ws.column_dimensions[get_column_letter(i)].width = w
     output = io.BytesIO()
     wb.save(output); output.seek(0)
-    return send_file(output, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', as_attachment=True, download_name=f'inventaire_imagine_{date.today().strftime("%Y%m%d")}.xlsx')
+    return send_file(output, mimetype='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', as_attachment=True, download_name=f'inventaire_imagine_{today_tn().strftime("%Y%m%d")}.xlsx')
 
 @app.route('/export/pdf')
 @permission_required_any('export_pdf', 'manage_equipment')
@@ -4578,8 +4634,11 @@ def cockpit_page():
 
 
 @app.route('/api/cockpit/state', methods=['GET', 'PUT'])
+@csrf.exempt
 @login_required
 def cockpit_api_state():
+    if request.method == 'PUT' and not request.is_json:
+        return jsonify({'error': 'invalid_content_type'}), 415
     """API JSON consommee par le cockpit (meme origine -> session deja valide).
     Repond toujours en JSON, jamais en redirection, pour que le front sache quoi faire."""
     if not current_user.has_permission('manage_cockpit'):
@@ -4807,4 +4866,5 @@ def init_db():
 init_db()
 
 if __name__ == '__main__':
-    app.run(debug=os.environ.get('FLASK_DEBUG', '1') == '1', host='0.0.0.0', port=5000)
+    app.run(debug=os.environ.get('FLASK_DEBUG') == '1',
+            host=os.environ.get('HOST', '127.0.0.1'), port=int(os.environ.get('PORT', 5000)))

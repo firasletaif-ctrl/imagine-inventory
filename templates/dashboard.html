@@ -91,7 +91,7 @@
             </div>
             <div class="card-footer">
                 {% if has_perm('borrow_equipment') %}
-                <button class="btn btn-sm btn-borrow" onclick="event.stopPropagation();openBorrowModal('{{ eq.id }}','{{ eq.name | escape }}',{{ eq.available_quantity }})" {% if eq.available_quantity == 0 %}disabled{% endif %}><span class="ui-icon" aria-hidden="true">outbox</span> Emprunter</button>
+                <button class="btn btn-sm btn-borrow" data-eid="{{ eq.id }}" data-name="{{ eq.name }}" data-max="{{ eq.available_quantity }}" onclick="event.stopPropagation();openBorrowModal(this.dataset.eid,this.dataset.name,+this.dataset.max)" {% if eq.available_quantity == 0 %}disabled{% endif %}><span class="ui-icon" aria-hidden="true">outbox</span> Emprunter</button>
                 {% endif %}
                 <span class="card-location"><span class="ui-icon" aria-hidden="true">location_on</span> {{ eq.location }}</span>
             </div>
@@ -200,7 +200,7 @@
             <div class="borrow-dates">{% if b.pickup_date %}<span class="borrow-return"><span class="ui-icon" aria-hidden="true">inventory_2</span> Prise: {{ b.pickup_date.strftime('%d/%m/%Y') }}</span>{% endif %}<span class="borrow-return {% if b.status == 'late' %}text-red{% endif %}"><span class="ui-icon" aria-hidden="true">schedule</span> Retour: {{ b.expected_return_date.strftime('%d/%m/%Y') }}{% if b.status == 'late' %} <span class="ui-icon" aria-hidden="true">warning</span> EN RETARD{% endif %}</span></div>
             <div class="borrow-action">
                 {% if b.user_id == current_user.id or current_user.has_permission('manage_users') %}
-                <button class="btn btn-sm btn-success" onclick="openReturnModal('{{ b.id }}','{{ (b.equipment.name if b.equipment else 'Supprimé') | escape }}',{{ b.quantity }})"><span class="ui-icon" aria-hidden="true">check_circle</span> Retourner</button>
+                <button class="btn btn-sm btn-success" data-bid="{{ b.id }}" data-name="{{ b.equipment.name if b.equipment else 'Supprimé' }}" data-qty="{{ b.quantity }}" onclick="openReturnModal(this.dataset.bid,this.dataset.name,+this.dataset.qty)"><span class="ui-icon" aria-hidden="true">check_circle</span> Retourner</button>
                 {% else %}
                 <span style="color:var(--gray-400);font-size:.75rem;padding:.25rem .5rem"><span class="ui-icon" aria-hidden="true">lock</span> {{ b.user.full_name }} uniquement</span>
                 {% endif %}

@@ -164,7 +164,7 @@
                     <span class="ui-icon" aria-hidden="true">edit</span> Modifier
                 </a>
                 <form method="POST" action="{{ url_for('delete_equipment', eid=eq.id) }}"
-                      onsubmit="return confirm('Supprimer definitivement {{ eq.name | escape }} ?')" style="display:inline">
+                      data-msg="Supprimer définitivement {{ eq.name }} ?" onsubmit="return confirm(this.dataset.msg)" style="display:inline">
                     <button type="submit" class="btn btn-danger"><span class="ui-icon" aria-hidden="true">delete</span> Supprimer</button>
                 </form>
                 <a href="{{ url_for('equipment_qrcode_print', eid=eq.id) }}" class="btn btn-secondary" target="_blank">
@@ -320,7 +320,7 @@
                         </td>
                         <td>
                             {% if b.status in ('active','late') and (b.user_id == current_user.id or has_perm('manage_users')) %}
-                            <button class="btn btn-sm btn-success" onclick='openReturnModal({{ b.id }}, {{ b.quantity }}, "{{ b.user.full_name | e }}", "{{ b.expected_return_date.strftime("%d/%m/%Y") }}")'><span class="ui-icon" aria-hidden="true">check_circle</span> Retourner</button>
+                            <button class="btn btn-sm btn-success" data-bid="{{ b.id }}" data-qty="{{ b.quantity }}" data-user="{{ b.user.full_name if b.user else '?' }}" data-date="{{ b.expected_return_date.strftime('%d/%m/%Y') }}" onclick="openReturnModal(this.dataset.bid,+this.dataset.qty,this.dataset.user,this.dataset.date)"><span class="ui-icon" aria-hidden="true">check_circle</span> Retourner</button>
                             {% endif %}
                         </td>
                     </tr>
@@ -571,7 +571,7 @@ if (chm) { chm.addEventListener('click', function(e) { if (e.target === this) th
 // ── Hub : retour + reparation ──
 function openReturnModal(bid, qty, user, retDate){
     document.getElementById('returnBorrowInfo').innerHTML =
-        'Emprunt de <strong>' + qty + 'x</strong> par <strong>' + user + '</strong> — retour prévu le <strong>' + retDate + '</strong>.';
+        'Emprunt de <strong>' + eqEsc(String(qty)) + 'x</strong> par <strong>' + eqEsc(user) + '</strong> — retour prévu le <strong>' + eqEsc(retDate) + '</strong>.';
     var inp = document.getElementById('returnRepairQty');
     inp.max = qty; inp.value = 0;
     document.getElementById('returnRepairMax').textContent = 'Max : ' + qty + ' (toute la quantité)';
