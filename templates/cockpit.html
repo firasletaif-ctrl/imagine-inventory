@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Cockpit commercial{% endblock %}
+{% block title %}Suivi commercial{% endblock %}
 
 {% block head %}
 <style>
@@ -24,15 +24,15 @@
 <div class="form-page" style="max-width:1400px">
 
     <div class="page-header">
-        <h1><span class="ui-icon" aria-hidden="true">business_center</span> Cockpit commercial</h1>
-        <p>Pipeline de leads, devis et marges, propositions et plan d'acquisition — sauvegardé dans la base d'Imagine Inventory.</p>
+        <h1><span class="ui-icon" aria-hidden="true">business_center</span> Suivi commercial</h1>
+        <p>Ajoutez vos prospects, notez les prochaines relances et préparez vos devis au même endroit.</p>
     </div>
 
     <div class="cockpit-tools">
-        <a href="#pipeline" onclick="cockpitGo('pipeline');return false;"><span class="ui-icon" aria-hidden="true">assignment</span> Pipeline</a>
-        <a href="#devis" onclick="cockpitGo('devis');return false;"><span class="ui-icon" aria-hidden="true">calculate</span> Devis &amp; marges</a>
-        <a href="#acquisition" onclick="cockpitGo('acquisition');return false;"><span class="ui-icon" aria-hidden="true">rocket_launch</span> Acquisition</a>
-        <a href="#plan" onclick="cockpitGo('plan');return false;"><span class="ui-icon" aria-hidden="true">map</span> Plan 90 jours</a>
+        <a href="#cockpit" onclick="cockpitGo('cockpit');return false;"><span class="ui-icon" aria-hidden="true">home</span> Accueil</a>
+        <a href="#pipeline" onclick="cockpitGo('pipeline');return false;"><span class="ui-icon" aria-hidden="true">groups</span> Prospects</a>
+        <a href="#devis" onclick="cockpitGo('devis');return false;"><span class="ui-icon" aria-hidden="true">calculate</span> Devis</a>
+        <a href="#proposition" onclick="cockpitGo('proposition');return false;"><span class="ui-icon" aria-hidden="true">description</span> Proposition</a>
     </div>
 
     <div class="cockpit-hint">
@@ -43,8 +43,8 @@
     </div>
 
     <div class="cockpit-panel">
-        <iframe id="cockpitFrame" title="Cockpit commercial"
-                src="{{ url_for('static', filename='cockpit/cockpit-agence.html') }}?embed=1&amp;api={{ url_for('cockpit_api_state') }}&amp;v=1"
+        <iframe id="cockpitFrame" title="Suivi commercial"
+                src="{{ url_for('static', filename='cockpit/cockpit-agence.html') }}?embed=1&amp;api={{ url_for('cockpit_api_state') }}&amp;v=2"
                 loading="lazy"></iframe>
     </div>
 
