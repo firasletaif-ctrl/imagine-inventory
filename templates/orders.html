@@ -51,7 +51,7 @@
         </div>
         {% if o.description %}<div class="order-desc">{{ o.description }}</div>{% endif %}
         <div class="order-meta">
-            <span><span class="ui-icon" aria-hidden="true">person</span> {{ o.created_by }} · {{ o.created_at.strftime('%d/%m/%Y') }}</span>
+            <span><span class="ui-icon" aria-hidden="true">person</span> {{ o.creator.full_name if o.creator else '—' }} · {{ o.created_at.strftime('%d/%m/%Y') }}</span>
             <span class="order-actions">
                 {% if has_perm('manage_orders','manage_equipment') %}
                 <form method="POST" action="{{ url_for('set_order_status', oid=o.id) }}" style="display:inline">

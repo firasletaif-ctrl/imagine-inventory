@@ -45,7 +45,7 @@
                 </div>
                 <div style="display:flex;gap:.5rem">
                     <button class="btn btn-sm btn-secondary edit-role-btn" data-role='{"id":{{ role.id }},"name":{{ role.name | tojson }},"icon":{{ role.icon | tojson }},"desc":{{ (role.description or '') | tojson }},"perms":{{ role.get_permissions() | tojson }}}'><span class="ui-icon" aria-hidden="true">edit</span> Modifier</button>
-                    <form method="POST" action="{{ url_for('delete_role',rid=role.id) }}" onsubmit="return confirm('Supprimer le role {{ role.name | replace("'","\\'") }} ?')"><button class="btn btn-sm btn-danger"><span class="ui-icon" aria-hidden="true">delete</span></button></form>
+                    <form method="POST" action="{{ url_for('delete_role',rid=role.id) }}" data-msg="Supprimer le rôle {{ role.name }} ?" onsubmit="return confirm(this.dataset.msg)"><button class="btn btn-sm btn-danger"><span class="ui-icon" aria-hidden="true">delete</span></button></form>
                 </div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:.35rem;margin-top:.75rem">

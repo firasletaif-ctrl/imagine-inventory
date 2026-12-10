@@ -1,3 +1,35 @@
+// CSRF guard : add the session token to POST forms and same-origin fetch writes.
+(function csrfGuard() {
+    var meta = document.querySelector('meta[name="csrf-token"]');
+    if (!meta) return;
+    var token = meta.getAttribute('content');
+    function addToken(form) {
+        if (!form || (form.method || '').toLowerCase() !== 'post') return;
+        if (form.querySelector('input[name="csrf_token"]')) return;
+        var input = document.createElement('input');
+        input.type = 'hidden'; input.name = 'csrf_token'; input.value = token;
+        form.appendChild(input);
+    }
+    document.addEventListener('submit', function (e) { addToken(e.target); }, true);
+    var nativeSubmit = HTMLFormElement.prototype.submit;
+    HTMLFormElement.prototype.submit = function () { addToken(this); return nativeSubmit.call(this); };
+    var nativeFetch = window.fetch;
+    if (nativeFetch) {
+        window.fetch = function (input, init) {
+            init = init || {};
+            var method = (init.method || (input && input.method) || 'GET').toUpperCase();
+            var url = typeof input === 'string' ? input : (input && input.url) || '';
+            var sameOrigin = !/^https?:\/\//i.test(url) || url.indexOf(location.origin) === 0;
+            if (sameOrigin && method !== 'GET' && method !== 'HEAD') {
+                var headers = new Headers(init.headers || {});
+                if (!headers.has('X-CSRFToken')) headers.set('X-CSRFToken', token);
+                init.headers = headers;
+            }
+            return nativeFetch.call(this, input, init);
+        };
+    }
+})();
+
 /* ═══════════════════════════════════════════════════════════════
    Imagine Inventory — Main JavaScript (v9)
    Comportements conservés + petites touches d'ergonomie :
