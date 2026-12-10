@@ -4595,15 +4595,30 @@ def _cockpit_clean(data):
     devis = []
     for d in (data.get('devis') or [])[:500]:
         if not isinstance(d, dict): continue
+        custom_columns = []
+        custom_keys = set()
+        for col in (d.get('customColumns') or [])[:20]:
+            if not isinstance(col, dict): continue
+            key = _cockpit_txt(col.get('key'), 60)
+            label = _cockpit_txt(col.get('label'), 80).strip()
+            if (not key.startswith('custom_') or not label
+                    or any(not (char.isalnum() or char in '_-') for char in key)
+                    or key in custom_keys):
+                continue
+            custom_keys.add(key)
+            custom_columns.append({'key': key, 'label': label})
         lignes = []
         for li in (d.get('lines') or [])[:300]:
             if not isinstance(li, dict): continue
+            raw_custom = li.get('custom') if isinstance(li.get('custom'), dict) else {}
+            custom_values = {key: _cockpit_txt(raw_custom.get(key), 200) for key in custom_keys}
             lignes.append({
                 'label': _cockpit_txt(li.get('label'), 200),
                 'cat': _cockpit_txt(li.get('cat'), 80),
                 'qty': _cockpit_num(li.get('qty')),
                 'cost': _cockpit_num(li.get('cost')),
                 'coef': _cockpit_num(li.get('coef'), 1.0),
+                'custom': custom_values,
             })
         devis.append({
             'id': _cockpit_txt(d.get('id') or uuid.uuid4().hex, 40),
@@ -4614,6 +4629,7 @@ def _cockpit_clean(data):
             'remise': _cockpit_num(d.get('remise')),
             'tva': _cockpit_num(d.get('tva'), 19.0),
             'lines': lignes,
+            'customColumns': custom_columns,
             'created': _cockpit_txt(d.get('created'), 10),
         })
     prop = data.get('proposal') if isinstance(data.get('proposal'), dict) else {}
@@ -4623,6 +4639,9 @@ def _cockpit_clean(data):
     prof = data.get('profile') if isinstance(data.get('profile'), dict) else {}
     profile = {k: _cockpit_txt(prof.get(k), 200) for k in ('agency','contact','tel','mail')}
     profile['tva'] = _cockpit_num(prof.get('tva'), 19.0)
+    logo_data = prof.get('logoData')
+    logo_prefixes = ('data:image/png;base64,', 'data:image/jpeg;base64,', 'data:image/webp;base64,')
+    profile['logoData'] = logo_data if isinstance(logo_data, str) and len(logo_data) <= 600_000 and logo_data.startswith(logo_prefixes) else ''
     return {'leads': leads, 'devis': devis, 'proposal': proposal, 'content': content, 'profile': profile}
 
 
