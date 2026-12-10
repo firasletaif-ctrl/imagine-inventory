@@ -514,24 +514,23 @@ function viewPipeline(){
 
 /* ---------- devis ---------- */
 let draft = null;
+const LINE_PRESETS = [
+  {cat:'Lieu', label:'Location de salle', coef:1.25},
+  {cat:'Traiteur', label:'Restauration / cocktail', coef:1.35},
+  {cat:'Technique', label:'Audiovisuel (son, lumière, écran)', coef:1.40},
+  {cat:'Scéno', label:'Décoration & scénographie', coef:1.45},
+  {cat:'Animation', label:'Animation / artiste / DJ', coef:1.50},
+  {cat:'Coordination', label:'Coordination & honoraires agence', coef:2.50},
+  {cat:'Transport', label:'Transport & logistique', coef:1.20},
+  {cat:'Print', label:'Goodies, print, signalétique', coef:1.60}
+];
 function newDraft(){
   return {id:uid(), client:'', event:'', date:'', pax:'', remise:0, tva:Number(state.profile.tva||19), lines:[], created:todayISO()};
 }
 function lineTotals(l){
-  const qty = Number(l.qty)||0, cost = Number(l.cost)||0;
-  // Compatibilité avec les anciens devis qui stockaient un coefficient.
-  const unitSale = l.saleUnit !== undefined && l.saleUnit !== null
-    ? Number(l.saleUnit)||0 : cost*(Number(l.coef)||0);
+  const qty = Number(l.qty)||0, cost = Number(l.cost)||0, coef = Number(l.coef)||0;
+  const unitSale = cost*coef;
   return {cost: qty*cost, sale: qty*unitSale, unitSale};
-}
-function normalizeQuoteLines(quote){
-  quote.lines = (Array.isArray(quote.lines) ? quote.lines : []).map(line => {
-    if(line.saleUnit === undefined || line.saleUnit === null){
-      return Object.assign({}, line, {saleUnit: lineTotals(line).unitSale});
-    }
-    return line;
-  });
-  return quote;
 }
 function draftTotals(d){
   const cost = d.lines.reduce((a,l)=>a+lineTotals(l).cost,0);
@@ -547,7 +546,7 @@ function draftTotals(d){
 function viewDevis(){
   const list = state.devis.slice().sort((a,b)=> (b.created||'').localeCompare(a.created||''));
   return pageHead('Commercial', 'Devis & marges',
-    'Ajoutez les postes du devis, puis saisissez pour chacun le coût et le prix de vente. Le total et la marge se calculent automatiquement.',
+    'Construisez un devis en partant de vos coûts d\'achat et d\'un coefficient : vous voyez la marge en direct, avant de l\'envoyer au client.',
     `<button class="btn primary" data-action="new-devis">+ Nouveau devis</button>`)
   + `<div class="card">
       <div class="cardhead"><h3>Devis enregistrés</h3><span class="hint">${list.length}</span></div>
@@ -557,7 +556,15 @@ function viewDevis(){
         <td class="num muted">${fmt(t.cost)}</td><td class="num">${fmt(t.ttc)}</td>
         <td class="num ${t.margePct<0.25?'t-bad':t.margePct<0.35?'t-warn':'t-ok'}">${pct(t.margePct)}</td>
         <td class="num"><button class="btn mini" data-action="open-devis" data-id="${d.id}">Ouvrir</button></td></tr>`;}).join('')}
-      </tbody></table>` : `<div class="empty">Aucun devis enregistré. Cliquez sur « Nouveau devis » pour commencer.</div>`}
+      </tbody></table>` : `<div class="empty">Aucun devis enregistré. Cliquez sur « Nouveau devis », puis ajoutez les postes dont vous avez besoin.</div>`}
+    </div>
+    <div class="card" style="margin-top:16px">
+      <div class="cardhead"><h3>Coefficients de référence</h3><span class="hint">à ajuster selon votre marché</span></div>
+      <div class="small body-text">
+        Le coefficient multiplie votre <b>coût d'achat</b> pour donner le prix de vente HT. Un coefficient 1,35 sur le traiteur = 26 % de marge brute.
+        Objectif sain pour une agence : <b class="t-accent">35 à 45 % de marge globale</b>, obtenue en portant la coordination à un coefficient élevé (c'est de la valeur, pas du débit).
+        En dessous de 25 %, vous achetez du travail, pas de la marge : refusez ou réduisez le périmètre.
+      </div>
     </div>`;
 }
 
@@ -566,9 +573,8 @@ function viewDevisEditor(id){
     const found = state.devis.find(d=>d.id===id);
     draft = found ? JSON.parse(JSON.stringify(found)) : newDraft();
   }
-  normalizeQuoteLines(draft);
   return pageHead('Devis', draft.client ? 'Devis — '+esc(draft.client) : 'Nouveau devis',
-    'Saisissez les coûts et les prix réellement prévus. Le total et la marge se mettent à jour pendant la saisie.',
+    'Renseignez le coût d\'achat réel. Le prix de vente, la marge et la TVA se calculent automatiquement.',
     `<button class="btn" data-action="back-devis">← Liste</button>
      <button class="btn" data-action="devis-to-proposal">→ Générer la proposition</button>
      <button class="btn primary" data-action="save-devis">Enregistrer</button>`)
@@ -580,16 +586,18 @@ function viewDevisEditor(id){
         <div class="field"><label>Nombre de participants</label><input type="number" data-dfield="pax" value="${esc(draft.pax)}" placeholder="Nombre de participants"></div>
       </div>
       <div class="sep"></div>
-      <button class="btn" data-action="add-line">+ Ajouter un poste au devis</button>
+      <div class="chips">
+        ${LINE_PRESETS.map((p,i)=>`<button class="chip" data-action="add-line" data-i="${i}">+ ${esc(p.label)}</button>`).join('')}
+      </div>
       <div style="overflow-x:auto">
       <table id="linetable">
         <thead><tr>
-          <th style="min-width:190px">Poste</th><th>Catégorie</th>
-          <th style="width:70px" class="num">Quantité</th><th style="width:110px" class="num">Coût unitaire</th>
-          <th style="width:125px" class="num">Prix de vente unitaire</th>
+          <th style="min-width:190px">Désignation</th><th>Catégorie</th>
+          <th style="width:70px" class="num">Qté</th><th style="width:110px" class="num">Coût unit.</th>
+          <th style="width:80px" class="num">Coef</th><th style="width:110px" class="num">PV unit.</th>
           <th style="width:110px" class="num">Total HT</th><th style="width:34px"></th>
         </tr></thead>
-        <tbody id="linebody">${draft.lines.map((l,i)=>lineRow(l,i)).join('') || `<tr><td colspan="7" class="empty">Cliquez sur « Ajouter un poste au devis ».</td></tr>`}</tbody>
+        <tbody id="linebody">${draft.lines.map((l,i)=>lineRow(l,i)).join('') || `<tr><td colspan="8" class="empty">Ajoutez une ligne (ou partez des chips ci-dessus).</td></tr>`}</tbody>
       </table>
       </div>
       <div class="totals" id="totals">${totalsHTML(draft)}</div>
@@ -607,7 +615,8 @@ function lineRow(l, i){
     <td><input data-line="${i}" data-k="cat" value="${esc(l.cat)}" placeholder="Catégorie"></td>
     <td><input class="num" type="number" data-line="${i}" data-k="qty" value="${esc(l.qty)}" min="0"></td>
     <td><input class="num" type="number" data-line="${i}" data-k="cost" value="${esc(l.cost)}" min="0"></td>
-    <td><input class="num" type="number" data-line="${i}" data-k="saleUnit" value="${esc(t.unitSale)}" min="0"></td>
+    <td><input class="num" type="number" data-line="${i}" data-k="coef" value="${esc(l.coef)}" step="0.05" min="1"></td>
+    <td class="num muted" data-cell="pv-${i}">${fmt(t.unitSale)}</td>
     <td class="num" data-cell="tot-${i}">${fmt(t.sale)}</td>
     <td><button class="btn mini danger" data-action="del-line" data-i="${i}" title="Supprimer">✕</button></td>
   </tr>`;
@@ -628,7 +637,7 @@ function refreshDevis(){
   const body = $('#linebody');
   if(!body) return;
   if(!draft.lines.length){
-    body.innerHTML = `<tr><td colspan="7" class="empty">Cliquez sur « Ajouter un poste au devis ».</td></tr>`;
+    body.innerHTML = `<tr><td colspan="8" class="empty">Ajoutez une ligne (ou partez des chips ci-dessus).</td></tr>`;
   } else {
     body.innerHTML = draft.lines.map((l,i)=>lineRow(l,i)).join('');
   }
@@ -801,7 +810,9 @@ document.addEventListener('click', e=>{
   if(a==='open-devis'){ draft = JSON.parse(JSON.stringify(state.devis.find(d=>d.id===t.dataset.id) || newDraft())); location.hash = '#devis/'+draft.id; route(); }
   if(a==='back-devis'){ draft = null; location.hash = '#devis'; }
   if(a==='add-line'){
-    draft.lines.push({label:'', cat:'', qty:1, cost:0, saleUnit:0});
+    const preset = LINE_PRESETS[Number(t.dataset.i)];
+    if(!preset) return;
+    draft.lines.push({label:preset.label, cat:preset.cat, qty:1, cost:0, coef:preset.coef});
     refreshDevis();
   }
   if(a==='del-line'){ draft.lines.splice(Number(t.dataset.i),1); refreshDevis(); }
