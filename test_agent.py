@@ -55,9 +55,10 @@ with A.app.app_context():
     check(one['ok'] and one['nb_tables'] == 1 and 'quantity' in one['structure'][0],
           "structure: détail d'une seule table")
     q = A._tool_query_table({'table': 'users', 'limit': 5})
-    check(q['ok'] and q['count'] >= 2, f'query_table: lignes users ({q.get("count")})')
-    check(all('password_hash' not in r for r in q['rows']), 'query_table: password_hash exclu')
-    check(all(isinstance(r.get('email'), str) for r in q['rows']), 'query_table: colonnes lisibles')
+    check(not q['ok'], 'query_table: table users refusée par liste blanche')
+    q = A._tool_query_table({'table': 'equipment', 'limit': 5})
+    check(q['ok'] and q['table'] == 'equipment', 'query_table: table métier autorisée')
+    check(not A._tool_query_table({'table': 'app_settings'})['ok'], 'query_table: secrets applicatifs interdits')
 
 # ── 4. Sans clé API -> 503 clair ──
 key = os.environ.pop('GROQ_API_KEY')
@@ -91,12 +92,15 @@ A._ai_chat_messages = fake_chat
 r = client.post('/api/ai/agent', json={'message': 'crée un événement le 25 décembre'})
 d = r.get_json()
 check(r.status_code == 200, 'POST /api/ai/agent -> 200')
-check(len(d.get('steps', [])) == 2, f"2 étapes d'outils (obtenu {d.get('steps')})")
+check(len(d.get('steps', [])) == 1, f"1 étape outil exécutée (obtenu {d.get('steps')})")
 check(d.get('steps', [{}])[0].get('tool') == 'search_equipment', 'étape 1 = search_equipment')
-check('créé' in d.get('reply', ''), 'réponse finale en français')
+check(d.get('pending_action', {}).get('tool') == 'create_event', 'création proposée à confirmation')
+check('confirmation' in d.get('reply', ''), 'demande explicite de confirmation')
+confirm = client.post('/api/ai/agent/confirm', json={'token': d['pending_action']['token']})
+check(confirm.status_code == 200, 'confirmation d’événement acceptée')
 with A.app.app_context():
     evt = A.Event.query.filter_by(title='Soirée Test Agent').first()
-check(evt is not None, 'événement réellement créé en base')
+check(evt is not None, 'événement créé uniquement après confirmation')
 check(evt and evt.location == 'Lac 2', 'champs de l\'événement corrects')
 # le system prompt contenait bien le catalogue d'outils
 sysmsg = calls[0][0]['content']
@@ -122,10 +126,12 @@ def fake_chat2(messages, temperature=0.2):
 A._ai_chat_messages = fake_chat2
 r = client.post('/api/ai/agent', json={'message': f'emprunte {eq.name} 5 jours'})
 d = r.get_json()
+check(r.status_code == 200 and d.get('pending_action', {}).get('tool') == 'create_borrow', 'emprunt proposé à confirmation')
+confirm = client.post('/api/ai/agent/confirm', json={'token': d['pending_action']['token']})
 with A.app.app_context():
     b = A.Borrow.query.filter_by(equipment_id=eq.id).order_by(A.Borrow.id.desc()).first()
-check(r.status_code == 200 and d['steps'] and d['steps'][0]['ok'] is True, 'outil create_borrow exécuté (ok)')
-check(b is not None and b.status == 'active', 'emprunt réellement créé en base')
+check(confirm.status_code == 200, 'confirmation d’emprunt acceptée')
+check(b is not None and b.status == 'active', 'emprunt créé après confirmation')
 # 2e appel : le modèle renvoie une reply finale
 def fake_chat3(messages, temperature=0.2):
     return json.dumps({'reply': f'{eq.name} est emprunté, retour le {ret}.'})
@@ -165,6 +171,15 @@ with A.app.app_context():
     n_events_after = A.Event.query.count()
 check(n_events_after == n_events_before, 'staff: aucun événement créé (permission bloquée)')
 check('inconnu ou non autorisé' in attempts[1][-1]['content'], 'modèle a été corrigé dans la boucle')
+
+# Confirmation token invalide refusé sans exécution et API non authentifiée en JSON.
+A._agent_rate.clear()
+r = client.post('/api/ai/agent/confirm', json={'token': 'bad-token'})
+check(r.status_code == 400, 'confirmation avec jeton invalide refusée')
+client.get('/logout')
+r = client.post('/api/ai/agent', json={'message': 'bonjour'}, follow_redirects=True)
+check(r.status_code == 401 and r.is_json, 'session expirée: API répond JSON 401')
+client.post('/login', data={'email': 'admin@imagine-events.com', 'password': 'admin123'})
 
 # ── 8. Rate-limit ──
 A._agent_rate.clear()
@@ -340,32 +355,35 @@ A._ai_chat_messages = fake_liar
 r = client.post('/api/ai/agent', json={'message': 'crée un événement réunion le 28 décembre'})
 d = r.get_json()
 check(r.status_code == 200, 'anti-mensonge: 200')
-check(len(fake_lie) == 3, f"anti-mensonge: 'c'est fait' rejeté, outil forcé ({len(fake_lie)} appels)")
+check(len(fake_lie) == 2, f"anti-mensonge: 'c'est fait' rejeté, outil forcé ({len(fake_lie)} appels)")
 check('action réussie' in fake_lie[1][-1]['content'], 'anti-mensonge: correction action injectée')
-check('Réunion Test AntiMensonge' in d.get('reply', ''), 'anti-mensonge: réponse finale')
+check(d.get('pending_action', {}).get('tool') == 'create_event', 'action réelle en attente de confirmation')
 with A.app.app_context():
     evt_ok = A.Event.query.filter_by(title='Réunion Test AntiMensonge').first()
-check(evt_ok is not None, 'anti-mensonge: événement RÉELLEMENT créé en base')
+check(evt_ok is None, 'anti-mensonge: aucun événement créé avant confirmation')
+confirmed = client.post('/api/ai/agent/confirm', json={'token': d['pending_action']['token']})
+with A.app.app_context():
+    evt_ok = A.Event.query.filter_by(title='Réunion Test AntiMensonge').first()
+check(confirmed.status_code == 200 and evt_ok is not None, 'anti-mensonge: événement créé après confirmation')
 
 # ── 19. Outil en échec (ok:false) + modèle qui dit quand même « c'est fait » ──
 fake_fail = []
 def fake_fail_liar(messages, temperature=0.2):
     fake_fail.append([dict(m) for m in messages])
-    if len(fake_fail) == 1:
-        return json.dumps({'tool': 'create_borrow', 'params': {'equipment_id': 999999,
-                                                             'quantity': 5, 'return_date': '2026-12-28'}})
-    if len(fake_fail) == 2:
-        return json.dumps({'reply': "C'est fait ✅ — 5 unités empruntées avec succès."})
-    return json.dumps({'reply': "Impossible : matériel introuvable (id 999999). Donne-moi le bon article et je réessaie."})
+    return json.dumps({'tool': 'create_borrow', 'params': {'equipment_id': 999999,
+                                                         'quantity': 5, 'return_date': '2026-12-28'}})
 A._ai_chat_messages = fake_fail_liar
 A._agent_rate.clear()
-r = client.post('/api/ai/agent', json={'message': 'emprune 5 chaises pour le 28'})
+r = client.post('/api/ai/agent', json={'message': 'emprunte 5 chaises pour le 28'})
 d = r.get_json()
-check(r.status_code == 200, 'echec+mensonge: 200')
-check(len(fake_fail) == 3, f"echec+mensonge: rejet apres ok:false ({len(fake_fail)} appels)")
-check('ok:false' in fake_fail[2][-1]['content'], 'echec+mensonge: correction cite ok:false')
-check('introuvable' in d.get('reply', ''), 'echec+mensonge: reponse finale = vraie erreur')
-check(d['steps'][0]['ok'] is False and 'introuvable' in d['steps'][0].get('detail', ''),
-      'echec+mensonge: pastille echec avec detail exact')
+check(r.status_code == 200 and d.get('pending_action', {}).get('tool') == 'create_borrow',
+      'action invalide: proposition envoyée en confirmation')
+confirmed = client.post('/api/ai/agent/confirm', json={'token': d['pending_action']['token']})
+result = confirmed.get_json()
+check(confirmed.status_code == 200 and result['steps'][0]['ok'] is False,
+      'action invalide: échec réel renvoyé au client')
+check('introuvable' in result.get('reply', ''), 'action invalide: erreur réelle visible')
+check(len(fake_fail) == 1, 'aucun second appel modèle avant confirmation')
+
 
 print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')
