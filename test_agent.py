@@ -211,4 +211,55 @@ html = client.get('/assistant').data.decode('utf-8')
 check('AG_FIRST = "Equipe"' in html, 'page: prénom injecté pour le message d’accueil')
 check('Equipe Logistique' in html and 'Staff' in html, 'page: nom + rôle affichés dans l’en-tête')
 
+# ── 11. Anti-faux : une liste de matériel SANS appel d'outil est rejetée ──
+A._agent_rate.clear()
+fake_calls = []
+def fake_invented(messages, temperature=0.2):
+    fake_calls.append([dict(m) for m in messages])
+    if len(fake_calls) == 1:
+        # reponse hallucinee : liens fiches + quantites, AUCUN outil appele
+        return json.dumps({'reply': '\n'.join(
+            f'- Enceintes JBL EON {i} — 2 unités (/equipment/{i})' for i in range(1, 8))})
+    return json.dumps({'reply': 'Voici la vraie liste : rien en base pour cet exemple.'})
+A._ai_chat_messages = fake_invented
+r = client.post('/api/ai/agent', json={'message': 'liste tout le materiel'})
+d = r.get_json()
+check(r.status_code == 200, 'anti-faux: 200')
+check(len(fake_calls) == 2, f'anti-faux: modele relance une 2e fois ({len(fake_calls)} appels)')
+check('RÈGLE NON RESPECTÉE' in fake_calls[1][-1]['content'], 'anti-faux: correction injectée au modèle')
+check('vraie liste' in d.get('reply', ''), 'anti-faux: réponse finale = 2e appel (base)')
+
+# ── 12. Synchro serveur : l'historique voyage avec le compte ──
+r = client.get('/assistant')
+check('vraie liste' in r.data.decode('utf-8'), 'sync: reponse visible au rechargement (meme appareil)')
+other = A.app.test_client()  # « 2e appareil » : nouveau navigateur, meme compte
+other.post('/login', data={'email': 'staff@imagine-events.com', 'password': 'staff123'})
+r2 = other.get('/assistant')
+check('vraie liste' in r2.data.decode('utf-8'), 'sync: visible depuis un 2e appareil')
+with A.app.app_context():
+    staff_row = A.User.query.filter_by(email='staff@imagine-events.com').first()
+    n_chat = A.ChatMessage.query.filter_by(user_id=staff_row.id).count()
+check(n_chat >= 4, f'sync: messages persistés en base ({n_chat})')
+
+# ── 13. Garde-fou 1 GB : plafond CHAT_KEEP par utilisateur ──
+with A.app.app_context():
+    staff_row = A.User.query.filter_by(email='staff@imagine-events.com').first()
+    for i in range(105):
+        A.db.session.add(A.ChatMessage(user_id=staff_row.id, role='user', content=f'ancien {i}'))
+    A.db.session.commit()
+    A._chat_save(staff_row.id, 'assistant', 'test plafond', cap=100)
+    n_after = A.ChatMessage.query.filter_by(user_id=staff_row.id).count()
+check(n_after == A.CHAT_KEEP, f'plafond: {n_after} messages en base (attendu {A.CHAT_KEEP})')
+
+# ── 14. search_equipment : limite 100 pour tout lister avec les vraies donnees ──
+with A.app.app_context():
+    res100 = A._tool_search_equipment({'query': '', 'limit': 999})
+check(res100['ok'] and res100['count'] <= 100, 'search: limite appliquée (≤100)')
+with A.app.test_request_context('/assistant'):
+    from flask_login import login_user
+    admin_u = A.User.query.filter_by(email='admin@imagine-events.com').first()
+    login_user(admin_u)
+    scat = {t['name']: t for t in A._agent_tool_catalog()}
+check('1-100' in scat['search_equipment']['params'], 'search: limite 100 annoncée au modèle')
+
 print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')

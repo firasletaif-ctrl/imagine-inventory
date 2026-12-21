@@ -395,6 +395,18 @@ class Notification(db.Model):
     read = db.Column(db.Boolean, default=False)
     created_at = db.Column(db.DateTime, default=tunisia_now)
 
+
+class ChatMessage(db.Model):
+    """Historique de l'assistant IA, cote serveur : synchronise entre tous les
+    appareils de l'utilisateur. Garde-fou espace (Render 1 GB) : seul un nombre
+    limite de messages est conserve par utilisateur (voir CHAT_KEEP)."""
+    __tablename__ = 'chat_messages'
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=False, index=True)
+    role = db.Column(db.String(20), nullable=False)          # 'user' | 'assistant'
+    content = db.Column(db.Text, nullable=False, default='')
+    created_at = db.Column(db.DateTime, default=tunisia_now, index=True)
+
 # ── NEW: Commandes de materiel personnalise (notes) ──
 class MaterialOrder(db.Model):
     __tablename__ = 'material_orders'
@@ -4226,6 +4238,39 @@ AGENT_RATE_MAX = 10        # messages utilisateur max par fenetre
 AGENT_RATE_WINDOW = 60     # fenetre de rate-limit en secondes
 _agent_rate = {}           # user_id -> [timestamps des messages recents]
 
+# ── Historique de discussion COTE SERVEUR (synchro entre appareils) ──
+# Garde-fou espace (Render : 1 GB) : taille des messages + plafond par
+# utilisateur. 100 messages x ~2 Ko = ~200 Ko/utilisateur, negligible.
+CHAT_KEEP = 100            # derniers messages conserves par utilisateur
+CHAT_CONTEXT = 12          # messages renvoyes au modele comme contexte
+CHAT_PAGE = 40             # messages affiches a l'ouverture de la page
+CHAT_MAX_USER = 2000       # taille max d'un message utilisateur
+CHAT_MAX_ASSISTANT = 8000  # taille max d'une reponse assistant
+
+
+def _chat_history_for(uid, limit=CHAT_CONTEXT):
+    """Derniers messages de l'utilisateur, dans l'ordre chronologique
+    (source de verite : la base, pas le navigateur)."""
+    rows = ChatMessage.query.filter_by(user_id=uid) \
+                            .order_by(ChatMessage.id.desc()).limit(limit).all()
+    return [{'role': r.role, 'content': r.content} for r in reversed(rows)]
+
+
+def _chat_save(uid, role, content, cap=4000):
+    """Ajoute un message + applique le plafond CHAT_KEEP (les plus vieux sont
+    supprimes) pour ne jamais faire grossir la base au-dela du necessaire."""
+    content = (content or '').strip()[:cap]
+    if not content:
+        return
+    db.session.add(ChatMessage(user_id=uid, role=role, content=content))
+    db.session.commit()
+    old = ChatMessage.query.filter_by(user_id=uid) \
+                           .order_by(ChatMessage.id.desc()).offset(CHAT_KEEP).all()
+    for m in old:
+        db.session.delete(m)
+    if old:
+        db.session.commit()
+
 
 def _agent_rate_ok(uid):
     """Rate-limit simple en memoire : protege le quota gratuit Groq."""
@@ -4266,7 +4311,7 @@ def _tool_search_equipment(p):
         limit = int(p.get('limit', 8) or 8)
     except (TypeError, ValueError):
         limit = 8
-    limit = max(1, min(limit, 20))
+    limit = max(1, min(limit, 100))  # 100 max : permet de TOUT lister avec les vraies donnees
     qry = Equipment.query
     if q:
         like = f'%{q}%'
@@ -4634,8 +4679,8 @@ def _agent_tool_catalog():
     """Outils proposés au modele, filtres selon les permissions de l'utilisateur."""
     tools = [
         {'name': 'search_equipment', 'label': 'Recherche matériel', 'perm': None,
-         'description': "Cherche un article du dépôt (nom, catégorie, référence, emplacement). Retourne id, quantités, disponibilité du jour, réparations.",
-         'params': "query (texte), limit (optionnel, 1-20)", 'fn': _tool_search_equipment},
+         'description': "Cherche un article du dépôt (nom, catégorie, référence, emplacement). Retourne id, quantités, disponibilité du jour, réparations. Utilise limit: 100 quand on te demande de TOUT lister.",
+         'params': "query (texte), limit (optionnel, 1-100, défaut 8 — mets 100 pour tout lister)", 'fn': _tool_search_equipment},
         {'name': 'get_equipment', 'label': 'Fiche matériel', 'perm': None,
          'description': "Détail complet d'un article par id : quantités, emprunts en cours, état, localisation.",
          'params': "equipment_id (nombre)", 'fn': _tool_get_equipment},
@@ -4706,7 +4751,7 @@ OUTILS DISPONIBLES POUR TOI :
 {tools_block}
 
 RÈGLES :
-1. N'invente JAMAIS de données : pour le stock, les disponibilités, le planning, les emprunts, les clients ou les statistiques, utilise les outils.
+1. N'invente JAMAIS de données : pour le stock, les disponibilités, le planning, les emprunts, les clients ou les statistiques, utilise les outils. TOUTE liste d'articles, de quantités ou de liens /equipment/ DOIT venir d'un résultat d'outil de CE tour — jamais de mémoire, jamais de remplissage, jamais d'articles « plausibles ». Si un article n'apparaît pas dans le résultat d'outil, dis simplement qu'il est introuvable. Pour lister tout le dépôt, appelle search_equipment avec limit: 100.
 2. Un seul appel d'outil à la fois.
 3. Actions (emprunter, retourner, créer un événement, réparations) : si la demande est explicite et complète, exécute-la directement. S'il manque une information essentielle (article, quantité, date), réponds avec reply pour demander cette information.
 4. Si un outil renvoie ok:false (permission refusée, stock insuffisant, id invalide…), explique-le clairement à l'utilisateur et propose la suite.
@@ -4763,6 +4808,23 @@ def _agent_exec(name, params):
     return {'ok': False, 'error': f'Outil inconnu : {name}'}, name
 
 
+def _agent_reply_is_fake_list(reply, steps):
+    """Detecte une 'liste de materiel' produite SANS AUCUN appel d'outil dans le
+    tour : dans ce cas les donnees viennent de la memoire du modele = inventees
+    (les vraies reponses passent toujours par un resultat d'outil)."""
+    if steps or not reply:
+        return False  # au moins un outil appele -> donnees issues de la base
+    if reply.count('/equipment/') >= 3:
+        return True   # liste de liens fiches materiel jamais fournie par les outils
+    items = [l.strip() for l in reply.split('\n')
+             if l.strip()[:2] in ('- ', '* ', '• ')]
+    if len(items) < 6:
+        return False
+    with_qty = [l for l in items
+                if any(c.isdigit() for c in l) and 'unit' in l.lower()]
+    return len(with_qty) >= 4
+
+
 def _agent_run(message, history):
     """Boucle de l'agent : appels IA successifs jusqu'à une réponse finale
     (max AGENT_MAX_TURNS appels d'outils). Lève RuntimeError('not_configured')."""
@@ -4781,6 +4843,7 @@ def _agent_run(message, history):
             msgs.append({'role': role, 'content': content})
     msgs.append({'role': 'user', 'content': message})
     steps = []
+    warned = False
     for _ in range(AGENT_MAX_TURNS):
         text = _ai_chat_messages(msgs, temperature=0.3) or ''
         decision = _agent_parse(text)
@@ -4799,10 +4862,23 @@ def _agent_run(message, history):
                                     "Poursuis : appelle un autre outil si nécessaire, "
                                     "sinon réponds à l'utilisateur avec reply."})
             continue
-        if decision and decision['type'] == 'reply':
-            return {'reply': decision['reply'], 'steps': steps}
-        # Reponse en texte libre (hors protocole) : on l'assume telle quelle.
-        return {'reply': text.strip() or "Désolé, je n'ai pas compris. Reformule ta demande.", 'steps': steps}
+        # ── Reponse finale (protocole reply, ou texte libre hors protocole) ──
+        reply = decision['reply'] if (decision and decision['type'] == 'reply') \
+            else (text.strip() or "Désolé, je n'ai pas compris. Reformule ta demande.")
+        # Garde-fou anti-hallucination : une liste de materiel SANS outil est
+        # rejetee UNE fois, le modele est oblige de repasser par la base.
+        if not warned and _agent_reply_is_fake_list(reply, steps):
+            warned = True
+            msgs.append({'role': 'assistant', 'content': text[:2000]})
+            msgs.append({'role': 'user',
+                         'content': "RÈGLE NON RESPECTÉE : tu viens de lister du matériel "
+                                    "(noms, quantités ou liens) SANS AUCUN appel d'outil dans ce tour. "
+                                    "C'est interdit — ces données seraient inventées. Tu DOIS appeler "
+                                    "search_equipment (avec limit: 100 si on te demande tout) pour obtenir "
+                                    "les vraies données de la base, puis répondre avec reply. "
+                                    "N'invente jamais de noms, quantités, ids ou liens."})
+            continue
+        return {'reply': reply, 'steps': steps}
     return {'reply': "J'ai atteint la limite d'actions de cette demande. "
                      "Reformule-la ou demande-moi simplement le résultat.", 'steps': steps}
 
@@ -4817,7 +4893,8 @@ def assistant_page():
         return redirect(url_for('dashboard'))
     return render_template('assistant.html', tools=_agent_tool_catalog(),
                            ai_ready=ai_configured(), provider=ai_provider(),
-                           first_name=(current_user.full_name or 'toi').split()[0])
+                           first_name=(current_user.full_name or 'toi').split()[0],
+                           history=_chat_history_for(current_user.id, CHAT_PAGE))
 
 
 @app.route('/api/ai/agent', methods=['POST'])
@@ -4837,7 +4914,9 @@ def api_agent_chat():
     if not _agent_rate_ok(current_user.id):
         return jsonify({'error': 'Trop de messages en peu de temps (limite anti-abus). '
                                  'Attends une minute puis réessaie.'}), 429
-    history = data.get('history') if isinstance(data.get('history'), list) else []
+    # Historique = base de donnees (synchro entre appareils), pas le navigateur.
+    history = _chat_history_for(current_user.id)
+    _chat_save(current_user.id, 'user', message, cap=CHAT_MAX_USER)
     try:
         result = _agent_run(message, history)
     except RuntimeError as e:
@@ -4856,6 +4935,7 @@ def api_agent_chat():
             pass
         print(f'[AGENT] {type(e).__name__}: {msg[:300]}')
         return jsonify({'error': f"Erreur IA : {msg[:150]}"}), 502
+    _chat_save(current_user.id, 'assistant', result.get('reply', ''), cap=CHAT_MAX_ASSISTANT)
     return jsonify(result)
 
 

@@ -135,12 +135,12 @@
     var input = document.getElementById('agInput');
     var sendBtn = document.getElementById('agSend');
     var chips = document.getElementById('agChips');
-    var STORE_KEY = 'ii-agent-chat-v1';
     var AG_FIRST = {{ first_name | tojson }};  // prenom du compte connecte
+    // Historique charge depuis le SERVEUR (base de donnees) : synchronise
+    // entre tous les appareils de l'utilisateur. Plus de localStorage.
+    var initial = {{ history | tojson }};
+    if (!Array.isArray(initial)) initial = [];
     var busy = false;
-    var history = [];
-    try { history = JSON.parse(localStorage.getItem(STORE_KEY) || '[]'); } catch (e) { history = []; }
-    if (!Array.isArray(history)) history = [];
 
     function esc(s) {
         return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -189,15 +189,13 @@
         msgsEl.appendChild(wrap);
         scrollDown();
     }
-    function save() {
-        try { localStorage.setItem(STORE_KEY, JSON.stringify(history.slice(-40))); } catch (e) {}
-    }
     function renderAll() {
         msgsEl.innerHTML = '';
         welcome();
-        history.forEach(function (m) {
+        initial.forEach(function (m) {
             if (m && (m.role === 'user' || m.role === 'assistant') && m.content) addMsg(m.role === 'user' ? 'user' : 'bot', m.content);
         });
+        if (initial.length) chips.style.display = 'none';  // discussion en cours : pas de suggestions
         scrollDown();
     }
     function welcome() {
@@ -227,15 +225,13 @@
         input.value = '';
         autoGrow();
         chips.style.display = 'none';
-        history.push({ role: 'user', content: text });
         addMsg('user', text);
-        save();
         showTyping();
         try {
             var r = await fetch('/api/ai/agent', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ message: text, history: history.slice(-12, -1) })
+                body: JSON.stringify({ message: text })
             });
             var d = await r.json();
             hideTyping();
@@ -243,10 +239,7 @@
                 addMsg('err', d.error || 'Erreur inattendue. Réessaie.');
             } else {
                 addSteps(d.steps);
-                var reply = (d.reply || '').trim() || '…';
-                history.push({ role: 'assistant', content: reply });
-                addMsg('bot', reply);
-                save();
+                addMsg('bot', (d.reply || '').trim() || '…');
             }
         } catch (e) {
             hideTyping();
