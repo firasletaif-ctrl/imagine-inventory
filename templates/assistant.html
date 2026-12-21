@@ -95,7 +95,7 @@
     <header class="ag-header">
         <div class="ag-avatar">🤖</div>
         <div style="min-width:0">
-            <h1>Assistant IA</h1>
+            <h1>Assistant IA <button type="button" id="agNewChat" class="ag-chip" style="margin-left:8px">Nouvelle conversation</button></h1>
             <div class="ag-sub">
                 {% if ai_ready %}
                 <span class="ag-dot on"></span>
@@ -124,7 +124,7 @@
         <textarea id="agInput" rows="1" placeholder="Pose une question ou demande une action… (Entrée pour envoyer)"></textarea>
         <button type="submit" class="ag-send" id="agSend" aria-label="Envoyer">↑</button>
     </form>
-    <div class="ag-hint">L'assistant utilise les données réelles du dépôt — vérifie toujours les dates et quantités avant de valider une action.</div>
+    <div class="ag-hint">Les questions peuvent transmettre des informations de l'inventaire (y compris détails d'événements et clients) au fournisseur d'IA configuré. L'assistant utilise les données réelles du dépôt — vérifie toujours les dates et quantités avant de valider une action.</div>
 </div>
 {% endblock %}
 {% block scripts %}
@@ -135,7 +135,9 @@
     var input = document.getElementById('agInput');
     var sendBtn = document.getElementById('agSend');
     var chips = document.getElementById('agChips');
-    var AG_FIRST = {{ first_name | tojson }};  // prenom du compte connecte
+    var AG_FIRST = {{ first_name | tojson }};
+    var csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || '';
+    var pendingAction = {{ pending_action | tojson }};  // prenom du compte connecte
     // Historique charge depuis le SERVEUR (base de donnees) : synchronise
     // entre tous les appareils de l'utilisateur. Plus de localStorage.
     var initial = {{ history | tojson }};
@@ -150,20 +152,19 @@
                 .replace(/`([^`]+)`/g, '<code>$1</code>');
     }
     function md(s) {
-        var lines = esc(s).split('\n'), out = [], inList = false;
+        var lines = esc(s).split('\n'), out = [], listTag = '';
         for (var i = 0; i < lines.length; i++) {
-            var l = lines[i];
-            var m = l.match(/^\s*[-*]\s+(.*)$/) || l.match(/^\s*\d+\.\s+(.*)$/);
+            var l = lines[i], bullet = l.match(/^\s*[-*]\s+(.*)$/), numbered = l.match(/^\s*\d+\.\s+(.*)$/);
+            var tag = numbered ? 'ol' : (bullet ? 'ul' : ''), m = numbered || bullet;
             if (m) {
-                if (!inList) { out.push('<ul>'); inList = true; }
+                if (listTag !== tag) { if (listTag) out.push('</' + listTag + '>'); out.push('<' + tag + '>'); listTag = tag; }
                 out.push('<li>' + inlineMd(m[1]) + '</li>');
             } else {
-                if (inList) { out.push('</ul>'); inList = false; }
-                if (l.trim() === '') out.push('<br>');
-                else out.push('<div>' + inlineMd(l) + '</div>');
+                if (listTag) { out.push('</' + listTag + '>'); listTag = ''; }
+                if (l.trim() === '') out.push('<br>'); else out.push('<div>' + inlineMd(l) + '</div>');
             }
         }
-        if (inList) out.push('</ul>');
+        if (listTag) out.push('</' + listTag + '>');
         return out.join('');
     }
     function scrollDown() { msgsEl.scrollTop = msgsEl.scrollHeight; }
@@ -189,11 +190,30 @@
         msgsEl.appendChild(wrap);
         scrollDown();
     }
+    function addConfirmation(action) {
+        if (!action || !action.token) return;
+        var box = document.createElement('div'); box.className = 'ag-steps';
+        var detail = document.createElement('span'); detail.textContent = action.label + (action.details ? ': ' + action.details : ''); box.appendChild(detail);
+        var yes = document.createElement('button'); yes.type = 'button'; yes.className = 'ag-chip'; yes.textContent = 'Confirmer ' + (action.label || 'cette action');
+        var no = document.createElement('button'); no.type = 'button'; no.className = 'ag-chip'; no.textContent = 'Annuler';
+        yes.onclick = async function () {
+            yes.disabled = true;
+            try {
+                var r = await fetch('/api/ai/agent/confirm', {method:'POST', headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken}, body:JSON.stringify({token:action.token})});
+                var ct = r.headers.get('content-type') || ''; var d = ct.includes('application/json') ? await r.json() : {};
+                if (!r.ok) throw new Error(d.error || (r.status === 401 ? 'Session expirée. Reconnectez-vous.' : 'Confirmation impossible.'));
+                box.remove(); addSteps(d.steps); addMsg('bot', d.reply || 'Action exécutée.');
+            } catch(e) { yes.disabled = false; addMsg('err', e.message || 'Erreur de confirmation.'); }
+        };
+        no.onclick = function () { box.remove(); };
+        box.appendChild(yes); box.appendChild(no); msgsEl.appendChild(box); scrollDown();
+    }
     function renderAll() {
         msgsEl.innerHTML = '';
         welcome();
         initial.forEach(function (m) {
             if (m && (m.role === 'user' || m.role === 'assistant') && m.content) addMsg(m.role === 'user' ? 'user' : 'bot', m.content);
+            else if (m && m.role === 'tool' && m.content) { try { addSteps([JSON.parse(m.content)]); } catch (_) {} }
         });
         if (initial.length) chips.style.display = 'none';  // discussion en cours : pas de suggestions
         scrollDown();
@@ -230,9 +250,13 @@
         try {
             var r = await fetch('/api/ai/agent', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': csrfToken },
                 body: JSON.stringify({ message: text })
             });
+            var ct = r.headers.get('content-type') || '';
+            if (!ct.includes('application/json')) {
+                hideTyping(); addMsg('err', r.status === 401 ? 'Session expirée. Reconnectez-vous.' : 'Réponse serveur invalide. Réessaie.'); return;
+            }
             var d = await r.json();
             hideTyping();
             if (!r.ok || d.error) {
@@ -240,6 +264,7 @@
             } else {
                 addSteps(d.steps);
                 addMsg('bot', (d.reply || '').trim() || '…');
+                addConfirmation(d.pending_action);
             }
         } catch (e) {
             hideTyping();
@@ -257,6 +282,16 @@
         input.style.height = Math.min(input.scrollHeight, 130) + 'px';
     }
 
+    document.getElementById('agNewChat').addEventListener('click', async function () {
+        if (busy) return;
+        if (!confirm('Effacer cette conversation et repartir de zéro ?')) return;
+        try {
+            var r = await fetch('/api/ai/agent/history', {method:'DELETE', headers:{'X-CSRFToken':csrfToken}});
+            var ct = r.headers.get('content-type') || ''; var d = ct.includes('application/json') ? await r.json() : {};
+            if (!r.ok) throw new Error(d.error || 'Impossible de réinitialiser la conversation.');
+            initial = []; msgsEl.innerHTML = ''; chips.style.display = ''; welcome();
+        } catch(e) { addMsg('err', e.message || 'Erreur réseau.'); }
+    });
     form.addEventListener('submit', function (e) { e.preventDefault(); send(input.value); });
     input.addEventListener('input', autoGrow);
     input.addEventListener('keydown', function (e) {
@@ -268,6 +303,7 @@
     });
 
     renderAll();
+    if (pendingAction && pendingAction.token) addConfirmation({token:pendingAction.token, label:pendingAction.tool, details:JSON.stringify(pendingAction.params || {})});
     input.focus();
 })();
 </script>
