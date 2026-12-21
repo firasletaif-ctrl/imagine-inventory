@@ -38,7 +38,7 @@ with A.app.test_request_context('/assistant'):
     admin = A.User.query.filter_by(email='admin@imagine-events.com').first()
     login_user(admin)
     names = [t['name'] for t in A._agent_tool_catalog()]
-    check(len(names) == 15, f'admin: 15 outils (obtenu {len(names)})')
+    check(len(names) == 16, f'admin: 16 outils (obtenu {len(names)})')
     check('create_event' in names and 'create_borrow' in names, 'actions présentes pour admin')
     check('get_db_structure' in names and 'query_table' in names, 'admin: outils base de données présents')
 
@@ -144,7 +144,8 @@ with A.app.test_request_context('/assistant'):
     names = [t['name'] for t in A._agent_tool_catalog()]
     check('create_borrow' in names and 'return_borrow' in names, 'staff: outils emprunt/retour')
     check('create_event' not in names and 'get_stats' not in names, 'staff: pas de create_event/get_stats')
-    check('get_db_structure' not in names and 'query_table' not in names, 'staff: pas d\'accès base technique')
+    check('get_db_structure' not in names and 'query_table' not in names
+          and 'get_activity_logs' not in names, 'staff: pas d\'accès base technique')
 # l'agent tente create_event avec un Staff -> refusé, jamais exécuté
 with A.app.app_context():
     n_events_before = A.Event.query.count()
@@ -261,5 +262,110 @@ with A.app.test_request_context('/assistant'):
     login_user(admin_u)
     scat = {t['name']: t for t in A._agent_tool_catalog()}
 check('1-100' in scat['search_equipment']['params'], 'search: limite 100 annoncée au modèle')
+
+# ── 15. Le PASSÉ : get_schedule period 'past' voit les événements passés ──
+with A.app.app_context():
+    # evenement dans la fenetre des 90 jours (sinon hors perimetre 'past')
+    target = A.today_tn() - timedelta(days=30)
+    ev_past = A.Event.query.filter_by(title='Vrai Événement Passé').first()
+    if not ev_past:
+        ev_past = A.Event(title='Vrai Événement Passé', event_date=target,
+                          end_date=target, start_time='10:00', end_time='18:00')
+        A.db.session.add(ev_past)
+    else:
+        ev_past.event_date = target
+        ev_past.end_date = target
+    A.db.session.commit()
+    res_past = A._tool_get_schedule({'period': 'past'})
+    res_up = A._tool_get_schedule({})
+check(res_past['ok'] and any(i['title'] == 'Vrai Événement Passé' for i in res_past['items']),
+      'passé: period=past voit les événements passés')
+check(not any(i['title'] == 'Vrai Événement Passé' for i in res_up['items']),
+      'passé: défaut upcoming n affiche que l\'avenir')
+check('PASSÉ' in res_past['period'], 'passé: période marquée PASSÉ')
+
+# ── 16. Historique des actions : get_activity_logs lit le passé ──
+with A.app.app_context():
+    A.db.session.add(A.ActivityLog(action='test_pass', description='Action de test historique',
+                                   timestamp=A.tunisia_now()))
+    A.db.session.commit()
+    res_log = A._tool_get_activity_logs({'days': 30})
+check(res_log['ok'] and any(i['action'] == 'test_pass' for i in res_log['items']),
+      'historique: get_activity_logs lit les actions passées')
+with A.app.test_request_context('/assistant'):
+    from flask_login import login_user
+    admin_u2 = A.User.query.filter_by(email='admin@imagine-events.com').first()
+    login_user(admin_u2)
+    scat2 = {t['name']: t for t in A._agent_tool_catalog()}
+check('get_activity_logs' in scat2 and 'past' in scat2['get_schedule']['params'],
+      'catalogue: outil historique + period past annoncés')
+
+# ── 17. Anti-faux ÉVÉNEMENTS : liste datée sans outil rejetée, outil forcé ──
+A._agent_rate.clear()
+fake_ev = []
+def fake_events(messages, temperature=0.2):
+    fake_ev.append([dict(m) for m in messages])
+    if len(fake_ev) == 1:
+        return json.dumps({'reply': "Les événements passés :\n"
+                                     "- Gala de fin d'année — 31/12/2026\n"
+                                     "- Lancement produit TechCorp — 10/01/2027\n"
+                                     "- Séminaire annuel Groupe El Mansour — 20/01/2027"})
+    if len(fake_ev) == 2:
+        return json.dumps({'tool': 'get_schedule', 'params': {'period': 'past'}})
+    return json.dumps({'reply': "Aucun événement enregistré pour cette période."})
+A._ai_chat_messages = fake_events
+r = client.post('/api/ai/agent', json={'message': 'quels événements ont eu lieu ces derniers mois ?'})
+d = r.get_json()
+check(r.status_code == 200, 'anti-faux evt: 200')
+check(len(fake_ev) == 3, f'anti-faux evt: rejet + outil + réponse ({len(fake_ev)} appels)')
+check('RÈGLE NON RESPECTÉE' in fake_ev[1][-1]['content'], 'anti-faux evt: correction injectée')
+check(d.get('steps') and d['steps'][0]['tool'] == 'get_schedule', 'anti-faux evt: get_schedule exécuté')
+check('Aucun événement' in d.get('reply', ''), 'anti-faux evt: réponse finale basée outil')
+
+# ── 18. Anti-mensonge : « c'est fait » sans outil d'action réussi ──
+A._agent_rate.clear()
+client.get('/logout')
+client.post('/login', data={'email': 'admin@imagine-events.com', 'password': 'admin123'})
+fake_lie = []
+def fake_liar(messages, temperature=0.2):
+    fake_lie.append([dict(m) for m in messages])
+    if len(fake_lie) == 1:
+        return json.dumps({'reply': "C'est fait ✅ — l'événement a bien été créé dans ton planning."})
+    if len(fake_lie) == 2:
+        return json.dumps({'tool': 'create_event', 'params': {'title': 'Réunion Test AntiMensonge',
+                                                             'event_date': '2026-12-28',
+                                                             'start_time': '09:00', 'end_time': '11:00'}})
+    return json.dumps({'reply': "Événement « Réunion Test AntiMensonge » créé le 28/12/2026 (09:00 → 11:00)."})
+A._ai_chat_messages = fake_liar
+r = client.post('/api/ai/agent', json={'message': 'crée un événement réunion le 28 décembre'})
+d = r.get_json()
+check(r.status_code == 200, 'anti-mensonge: 200')
+check(len(fake_lie) == 3, f"anti-mensonge: 'c'est fait' rejeté, outil forcé ({len(fake_lie)} appels)")
+check('action réussie' in fake_lie[1][-1]['content'], 'anti-mensonge: correction action injectée')
+check('Réunion Test AntiMensonge' in d.get('reply', ''), 'anti-mensonge: réponse finale')
+with A.app.app_context():
+    evt_ok = A.Event.query.filter_by(title='Réunion Test AntiMensonge').first()
+check(evt_ok is not None, 'anti-mensonge: événement RÉELLEMENT créé en base')
+
+# ── 19. Outil en échec (ok:false) + modèle qui dit quand même « c'est fait » ──
+fake_fail = []
+def fake_fail_liar(messages, temperature=0.2):
+    fake_fail.append([dict(m) for m in messages])
+    if len(fake_fail) == 1:
+        return json.dumps({'tool': 'create_borrow', 'params': {'equipment_id': 999999,
+                                                             'quantity': 5, 'return_date': '2026-12-28'}})
+    if len(fake_fail) == 2:
+        return json.dumps({'reply': "C'est fait ✅ — 5 unités empruntées avec succès."})
+    return json.dumps({'reply': "Impossible : matériel introuvable (id 999999). Donne-moi le bon article et je réessaie."})
+A._ai_chat_messages = fake_fail_liar
+A._agent_rate.clear()
+r = client.post('/api/ai/agent', json={'message': 'emprune 5 chaises pour le 28'})
+d = r.get_json()
+check(r.status_code == 200, 'echec+mensonge: 200')
+check(len(fake_fail) == 3, f"echec+mensonge: rejet apres ok:false ({len(fake_fail)} appels)")
+check('ok:false' in fake_fail[2][-1]['content'], 'echec+mensonge: correction cite ok:false')
+check('introuvable' in d.get('reply', ''), 'echec+mensonge: reponse finale = vraie erreur')
+check(d['steps'][0]['ok'] is False and 'introuvable' in d['steps'][0].get('detail', ''),
+      'echec+mensonge: pastille echec avec detail exact')
 
 print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')
