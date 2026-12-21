@@ -4805,7 +4805,8 @@ RÈGLES :
 7. Hors périmètre des outils (aide sur l'usage du site, questions sans rapport avec le dépôt), réponds directement avec reply.
 8. Tu ne modifies la base QUE via les outils listés ci-dessus.
 9. PERSONNALISATION : appelle l'utilisateur par son prénom « {first_name} » — salue-le avec à l'accueil et emploie-le naturellement quand c'est pertinent (jamais de façon forcée). Traite chaque utilisateur selon SON rôle (les permissions varient d'un compte à l'autre).
-10. LE PASSÉ ET LES RÉSULTATS VIDES : get_schedule ne voit que l'avenir par DÉFAUT — pour ce qui s'est passé (« a eu lieu », événements passés, historique), appelle get_schedule avec period: "past" (90 derniers jours) ou "all", et get_activity_logs pour l'historique des actions. Si un outil ne retourne RIEN, réponds exactement « aucun enregistré pour cette période » — n'invente JAMAIS d'événements, de dates ou de noms pour remplir le vide, et ne prétends jamais avoir vérifié quelque chose que tu n'as pas appelé via un outil CE tour."""
+10. LE PASSÉ ET LES RÉSULTATS VIDES : get_schedule ne voit que l'avenir par DÉFAUT — pour ce qui s'est passé (« a eu lieu », événements passés, historique), appelle get_schedule avec period: "past" (90 derniers jours) ou "all", et get_activity_logs pour l'historique des actions. Si un outil ne retourne RIEN, réponds exactement « aucun enregistré pour cette période » — n'invente JAMAIS d'événements, de dates ou de noms pour remplir le vide, et ne prétends jamais avoir vérifié quelque chose que tu n'as pas appelé via un outil CE tour.
+11. HONNÊTETÉ DES ACTIONS : n'annonce JAMAIS qu'une action est réussie (« c'est fait », « créé », « emprunté »…) sans avoir le résultat ok:true de l'outil d'action correspondant CE tour. Si le résultat est ok:false, dis exactement l'erreur à l'utilisateur — ne cache jamais un échec."""
 
 
 def _agent_parse(text):
@@ -4898,6 +4899,37 @@ def _agent_reply_is_unverified(reply, steps, question):
     return False
 
 
+_ACTION_TOOL_NAMES = frozenset({'create_borrow', 'return_borrow', 'create_event',
+                                'report_repair', 'mark_repaired'})
+_SUCCESS_CLAIM_WORDS = (
+    'créé', 'cree', 'créée', 'creee', 'emprunté', 'emprunte', 'enregistré', 'enregistre',
+    'retourné', 'retourne', 'effectué', 'effectue', 'supprimé', 'supprime',
+    "c'est fait", 'cest fait', 'succès', 'succes', 'terminé', 'termine',
+    'remis en stock', 'mise en réparation', 'passe en réparation', 'passé en réparation',
+    'a bien été', 'a bien ete', 'est fait', 'avec succès', 'avec succes',
+)
+_NEGATION_WORDS = ('aucun', 'aucune', 'rien', 'pas ', 'jamais', 'impossible',
+                   'désolé', 'desole', 'échec', 'echec', 'refus', 'erreur')
+
+
+def _agent_reply_claims_action_success(reply, steps):
+    """VRAI si le modele annonce un succes d'ACTION (« c'est fait », « créé »…)
+    alors qu'aucun outil d'action n'a reussi (ok:true) dans ce tour.
+    Soit il n'a rien execute, soit l'outil a echoue et il le cache — dans les
+    deux cas l'utilisateur verrait « rien n'y est » : on rejette et on le
+    force a relire le vrai resultat de l'outil."""
+    if not reply:
+        return False
+    import re
+    # Phrasees negatives (« aucun enregistré », « je n'ai pas pu »…) : ignorees.
+    sentences = re.split(r'[.!?\n]', reply.lower())
+    positive = ' '.join(s for s in sentences
+                        if not any(n in s for n in _NEGATION_WORDS))
+    if not any(w in positive for w in _SUCCESS_CLAIM_WORDS):
+        return False
+    return not any(s.get('tool') in _ACTION_TOOL_NAMES and s.get('ok') for s in steps)
+
+
 def _agent_run(message, history):
     """Boucle de l'agent : appels IA successifs jusqu'à une réponse finale
     (max AGENT_MAX_TURNS appels d'outils). Lève RuntimeError('not_configured')."""
@@ -4927,7 +4959,9 @@ def _agent_run(message, history):
                                         "Utilise uniquement la liste des outils, ou réponds directement avec reply."})
                 continue
             res, label = _agent_exec(decision['tool'], decision['params'])
-            steps.append({'tool': decision['tool'], 'label': label, 'ok': bool(res.get('ok', True))})
+            steps.append({'tool': decision['tool'], 'label': label,
+                          'ok': bool(res.get('ok', True)),
+                          'detail': str(res.get('error') or '')[:200]})
             msgs.append({'role': 'assistant', 'content': text[:2000]})
             msgs.append({'role': 'user',
                          'content': f"RÉSULTAT DE L'OUTIL {decision['tool']} :\n"
@@ -4938,21 +4972,42 @@ def _agent_run(message, history):
         # ── Reponse finale (protocole reply, ou texte libre hors protocole) ──
         reply = decision['reply'] if (decision and decision['type'] == 'reply') \
             else (text.strip() or "Désolé, je n'ai pas compris. Reformule ta demande.")
-        # Garde-fou anti-hallucination : des donnees factuelles SANS outil sont
-        # rejetees UNE fois, le modele est oblige de repasser par la base.
-        if not warned and _agent_reply_is_unverified(reply, steps, message):
+        # Garde-fous (rejetes UNE fois chacun, le modele doit repasser par la base) :
+        # 1) donnees factuelles SANS aucun outil -> inventees
+        # 2) succes d'ACTION annonce SANS outil d'action reussi -> mensonge
+        violation = None
+        if not warned:
+            if _agent_reply_is_unverified(reply, steps, message):
+                violation = 'data'
+            elif _agent_reply_claims_action_success(reply, steps):
+                violation = 'action'
+        if violation:
             warned = True
             msgs.append({'role': 'assistant', 'content': text[:2000]})
-            msgs.append({'role': 'user',
-                         'content': "RÈGLE NON RESPECTÉE : tu viens d'affirmer des données concrètes "
-                                    "(articles, dates, événements, quantités, liens) SANS AUCUN appel "
-                                    "d'outil dans ce tour. C'est interdit — ces informations seraient "
-                                    "inventées. Tu DOIS appeler l'outil adapté pour obtenir les vraies "
-                                    "données de la base : search_equipment (limit: 100 pour tout lister), "
-                                    "get_schedule (period: 'past' pour le passé, 'upcoming' pour l'avenir), "
-                                    "get_event, list_borrows, get_activity_logs… puis répondre avec reply. "
-                                    "N'invente jamais de noms, dates, quantités, ids ou liens — et si un "
-                                    "outil ne retourne RIEN, dis « rien d'enregistré pour cette période »."})
+            if violation == 'data':
+                correction = (
+                    "RÈGLE NON RESPECTÉE : tu viens d'affirmer des données concrètes "
+                    "(articles, dates, événements, quantités, liens) SANS AUCUN appel "
+                    "d'outil dans ce tour. C'est interdit — ces informations seraient "
+                    "inventées. Tu DOIS appeler l'outil adapté pour obtenir les vraies "
+                    "données de la base : search_equipment (limit: 100 pour tout lister), "
+                    "get_schedule (period: 'past' pour le passé, 'upcoming' pour l'avenir), "
+                    "get_event, list_borrows, get_activity_logs… puis répondre avec reply. "
+                    "N'invente jamais de noms, dates, quantités, ids ou liens — et si un "
+                    "outil ne retourne RIEN, dis « rien d'enregistré pour cette période ».")
+            else:
+                correction = (
+                    "RÈGLE NON RESPECTÉE : tu as annoncé une action réussie "
+                    "(« c'est fait », « créé », « emprunté »…) alors qu'aucun outil "
+                    "d'action n'a réussi dans ce tour. Soit tu n'as rien exécuté, soit "
+                    "l'outil a échoué (ok:false) et tu le caches. Tu DOIS relire le "
+                    "RÉSULTAT de l'outil dans l'historique : s'il a échoué (ok:false), "
+                    "explique à l'utilisateur l'erreur EXACTE et n'affirme surtout pas "
+                    "que c'est fait ; s'il n'a pas été appelé, appelle-le maintenant "
+                    "(create_borrow, return_borrow, create_event, report_repair, "
+                    "mark_repaired), vérifie son résultat, puis réponds avec reply en "
+                    "te basant uniquement sur ce VRAI résultat.")
+            msgs.append({'role': 'user', 'content': correction})
             continue
         return {'reply': reply, 'steps': steps}
     return {'reply': "J'ai atteint la limite d'actions de cette demande. "

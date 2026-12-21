@@ -322,4 +322,50 @@ check('RÈGLE NON RESPECTÉE' in fake_ev[1][-1]['content'], 'anti-faux evt: corr
 check(d.get('steps') and d['steps'][0]['tool'] == 'get_schedule', 'anti-faux evt: get_schedule exécuté')
 check('Aucun événement' in d.get('reply', ''), 'anti-faux evt: réponse finale basée outil')
 
+# ── 18. Anti-mensonge : « c'est fait » sans outil d'action réussi ──
+A._agent_rate.clear()
+client.get('/logout')
+client.post('/login', data={'email': 'admin@imagine-events.com', 'password': 'admin123'})
+fake_lie = []
+def fake_liar(messages, temperature=0.2):
+    fake_lie.append([dict(m) for m in messages])
+    if len(fake_lie) == 1:
+        return json.dumps({'reply': "C'est fait ✅ — l'événement a bien été créé dans ton planning."})
+    if len(fake_lie) == 2:
+        return json.dumps({'tool': 'create_event', 'params': {'title': 'Réunion Test AntiMensonge',
+                                                             'event_date': '2026-12-28',
+                                                             'start_time': '09:00', 'end_time': '11:00'}})
+    return json.dumps({'reply': "Événement « Réunion Test AntiMensonge » créé le 28/12/2026 (09:00 → 11:00)."})
+A._ai_chat_messages = fake_liar
+r = client.post('/api/ai/agent', json={'message': 'crée un événement réunion le 28 décembre'})
+d = r.get_json()
+check(r.status_code == 200, 'anti-mensonge: 200')
+check(len(fake_lie) == 3, f"anti-mensonge: 'c'est fait' rejeté, outil forcé ({len(fake_lie)} appels)")
+check('action réussie' in fake_lie[1][-1]['content'], 'anti-mensonge: correction action injectée')
+check('Réunion Test AntiMensonge' in d.get('reply', ''), 'anti-mensonge: réponse finale')
+with A.app.app_context():
+    evt_ok = A.Event.query.filter_by(title='Réunion Test AntiMensonge').first()
+check(evt_ok is not None, 'anti-mensonge: événement RÉELLEMENT créé en base')
+
+# ── 19. Outil en échec (ok:false) + modèle qui dit quand même « c'est fait » ──
+fake_fail = []
+def fake_fail_liar(messages, temperature=0.2):
+    fake_fail.append([dict(m) for m in messages])
+    if len(fake_fail) == 1:
+        return json.dumps({'tool': 'create_borrow', 'params': {'equipment_id': 999999,
+                                                             'quantity': 5, 'return_date': '2026-12-28'}})
+    if len(fake_fail) == 2:
+        return json.dumps({'reply': "C'est fait ✅ — 5 unités empruntées avec succès."})
+    return json.dumps({'reply': "Impossible : matériel introuvable (id 999999). Donne-moi le bon article et je réessaie."})
+A._ai_chat_messages = fake_fail_liar
+A._agent_rate.clear()
+r = client.post('/api/ai/agent', json={'message': 'emprune 5 chaises pour le 28'})
+d = r.get_json()
+check(r.status_code == 200, 'echec+mensonge: 200')
+check(len(fake_fail) == 3, f"echec+mensonge: rejet apres ok:false ({len(fake_fail)} appels)")
+check('ok:false' in fake_fail[2][-1]['content'], 'echec+mensonge: correction cite ok:false')
+check('introuvable' in d.get('reply', ''), 'echec+mensonge: reponse finale = vraie erreur')
+check(d['steps'][0]['ok'] is False and 'introuvable' in d['steps'][0].get('detail', ''),
+      'echec+mensonge: pastille echec avec detail exact')
+
 print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')

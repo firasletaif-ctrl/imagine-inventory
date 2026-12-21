@@ -184,6 +184,7 @@
             el.className = 'ag-step' + (s.ok === false ? ' ko' : '');
             el.innerHTML = '<span class="ui-icon" aria-hidden="true">' + (s.ok === false ? 'error' : 'build') + '</span>' +
                 esc(s.label || s.tool) + (s.ok === false ? ' — échec' : '');
+            if (s.detail) el.title = s.detail;  // survole : la raison exacte de l'échec
             wrap.appendChild(el);
         });
         msgsEl.appendChild(wrap);
