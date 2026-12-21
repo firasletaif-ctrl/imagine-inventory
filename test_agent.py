@@ -1,0 +1,154 @@
+"""Tests de l'assistant IA intégré (boucle d'outils simulée — pas d'appel réseau)."""
+import os, json, sys
+os.environ['FLASK_DEBUG'] = '1'
+os.environ['GROQ_API_KEY'] = 'test-key-fake'
+
+import app as A
+
+A.app.config['WTF_CSRF_ENABLED'] = False
+A.app.config['TESTING'] = True
+client = A.app.test_client()
+
+ok = 0
+def check(cond, label):
+    global ok
+    print(('  ✅ ' if cond else '  ❌ ') + label)
+    if not cond:
+        sys.exit('ECHEC: ' + label)
+    ok += 1
+
+# ── 1. Login admin ──
+r = client.post('/login', data={'email': 'admin@imagine-events.com', 'password': 'admin123'})
+check(r.status_code in (302, 200), 'login admin')
+
+# ── 2. Page /assistant ──
+r = client.get('/assistant')
+check(r.status_code == 200, 'GET /assistant -> 200')
+html = r.data.decode('utf-8')
+check('Assistant IA' in html, 'titre présent')
+check('agForm' in html and 'agMsgs' in html, 'markup du chat présent')
+check('smart_toy' in open('templates/base.html', encoding='utf-8').read(), 'lien sidebar présent')
+
+# ── 3. Outils disponibles (admin = tout) ──
+with A.app.test_request_context('/assistant'):
+    from flask_login import login_user
+    admin = A.User.query.filter_by(email='admin@imagine-events.com').first()
+    login_user(admin)
+    names = [t['name'] for t in A._agent_tool_catalog()]
+    check(len(names) == 13, f'admin: 13 outils (obtenu {len(names)})')
+    check('create_event' in names and 'create_borrow' in names, 'actions présentes pour admin')
+
+# ── 4. Sans clé API -> 503 clair ──
+key = os.environ.pop('GROQ_API_KEY')
+r = client.post('/api/ai/agent', json={'message': 'salut'})
+check(r.status_code == 503 and 'GROQ_API_KEY' in r.get_json().get('error', ''), '503 + message de config sans clé')
+os.environ['GROQ_API_KEY'] = key
+
+# ── 5. Boucle d'outils simulée : recherche + création d'événement ──
+# Données de test : un article de depot si la base est vide
+with A.app.app_context():
+    if A.Equipment.query.count() == 0:
+        cat = A.Category(name='Mobilier', icon='🛋️')
+        A.db.session.add(cat)
+        A.db.session.flush()
+        A.db.session.add(A.Equipment(name='Chaises pliantes', category_id=cat.id,
+                                     total_quantity=20, available_quantity=20))
+        A.db.session.commit()
+A._agent_rate.clear()
+calls = []
+def fake_chat(messages, temperature=0.2):
+    calls.append([dict(m) for m in messages])  # instantane : msgs est mutable
+    if len(calls) == 1:
+        return json.dumps({'tool': 'search_equipment', 'params': {'query': 'chaise'}})
+    if len(calls) == 2:
+        return json.dumps({'tool': 'create_event', 'params': {
+            'title': 'Soirée Test Agent', 'event_date': '2026-12-25',
+            'start_time': '20:00', 'end_time': '23:00', 'location': 'Lac 2'}})
+    return json.dumps({'reply': "J'ai cherché les chaises et créé l'événement du 25/12."})
+A._ai_chat_messages = fake_chat
+
+r = client.post('/api/ai/agent', json={'message': 'crée un événement le 25 décembre'})
+d = r.get_json()
+check(r.status_code == 200, 'POST /api/ai/agent -> 200')
+check(len(d.get('steps', [])) == 2, f"2 étapes d'outils (obtenu {d.get('steps')})")
+check(d.get('steps', [{}])[0].get('tool') == 'search_equipment', 'étape 1 = search_equipment')
+check('créé' in d.get('reply', ''), 'réponse finale en français')
+with A.app.app_context():
+    evt = A.Event.query.filter_by(title='Soirée Test Agent').first()
+check(evt is not None, 'événement réellement créé en base')
+check(evt and evt.location == 'Lac 2', 'champs de l\'événement corrects')
+# le system prompt contenait bien le catalogue d'outils
+sysmsg = calls[0][0]['content']
+check('create_event' in sysmsg and 'PROTOCOLE' in sysmsg, 'prompt system = catalogue + protocole')
+# l'historique a bien été rejoué (le 2e appel contient le résultat de l'outil)
+second_tools = [m['content'] for m in calls[1] if 'RÉSULTAT DE L\'OUTIL' in m['content']]
+check(len(second_tools) == 1 and 'search_equipment' in second_tools[0] and '"ok"' in second_tools[0],
+      'résultat outil (recherche) injecté dans la 2e requête')
+
+# ── 6. Emprunt simulé via l'agent ──
+with A.app.app_context():
+    eq = A.Equipment.query.filter(A.Equipment.available_quantity > 0).first()
+check(eq is not None, 'un matériel disponible en base')
+from datetime import date, timedelta
+ret = (date(2026, 12, 21) + timedelta(days=5)).isoformat()
+btool_calls = []
+def fake_chat2(messages, temperature=0.2):
+    btool_calls.append(messages)
+    if len(btool_calls) == 1:
+        return json.dumps({'tool': 'create_borrow', 'params': {
+            'equipment_id': eq.id, 'quantity': 1, 'return_date': ret}})
+    return json.dumps({'reply': f'{eq.name} emprunté avec succès, retour le {ret}.'})
+A._ai_chat_messages = fake_chat2
+r = client.post('/api/ai/agent', json={'message': f'emprunte {eq.name} 5 jours'})
+d = r.get_json()
+with A.app.app_context():
+    b = A.Borrow.query.filter_by(equipment_id=eq.id).order_by(A.Borrow.id.desc()).first()
+check(r.status_code == 200 and d['steps'] and d['steps'][0]['ok'] is True, 'outil create_borrow exécuté (ok)')
+check(b is not None and b.status == 'active', 'emprunt réellement créé en base')
+# 2e appel : le modèle renvoie une reply finale
+def fake_chat3(messages, temperature=0.2):
+    return json.dumps({'reply': f'{eq.name} est emprunté, retour le {ret}.'})
+A._ai_chat_messages = fake_chat3
+r = client.post('/api/ai/agent', json={'message': 'confirme'})
+check(r.status_code == 200 and 'emprunté' in r.get_json().get('reply', ''), 'réponse finale après action')
+
+# ── 7. Permissions : le Staff ne voit PAS les actions de planning ──
+A._agent_rate.clear()
+r = client.get('/logout')
+r = client.post('/login', data={'email': 'staff@imagine-events.com', 'password': 'staff123'})
+with A.app.test_request_context('/assistant'):
+    from flask_login import login_user
+    staff = A.User.query.filter_by(email='staff@imagine-events.com').first()
+    login_user(staff)
+    names = [t['name'] for t in A._agent_tool_catalog()]
+    check('create_borrow' in names and 'return_borrow' in names, 'staff: outils emprunt/retour')
+    check('create_event' not in names and 'get_stats' not in names, 'staff: pas de create_event/get_stats')
+# l'agent tente create_event avec un Staff -> refusé, jamais exécuté
+with A.app.app_context():
+    n_events_before = A.Event.query.count()
+attempts = []
+def fake_staff(messages, temperature=0.2):
+    attempts.append(messages)
+    if len(attempts) == 1:
+        return json.dumps({'tool': 'create_event', 'params': {'title': 'HACK', 'event_date': '2026-12-30'}})
+    return json.dumps({'reply': "Je n'ai pas la permission de créer des événements avec ton compte."})
+A._ai_chat_messages = fake_staff
+A._agent_rate.clear()
+r = client.post('/api/ai/agent', json={'message': 'crée un événement'})
+d = r.get_json()
+check(r.status_code == 200, 'staff: requête acceptée')
+check(d.get('steps') == [], 'staff: aucune étape outil exécutée')
+with A.app.app_context():
+    n_events_after = A.Event.query.count()
+check(n_events_after == n_events_before, 'staff: aucun événement créé (permission bloquée)')
+check('inconnu ou non autorisé' in attempts[1][-1]['content'], 'modèle a été corrigé dans la boucle')
+
+# ── 8. Rate-limit ──
+A._agent_rate.clear()
+A._ai_chat_messages = lambda m, temperature=0.2: json.dumps({'reply': 'ok'})
+last = None
+for i in range(12):
+    last = client.post('/api/ai/agent', json={'message': f'msg {i}'})
+check(last.status_code == 429, f'12e message en 429 (obtenu {last.status_code})')
+
+print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')

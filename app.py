@@ -3983,6 +3983,15 @@ def recap_ai(evid):
 def _ai_chat(prompt, system='Tu es un assistant interne.', temperature=0.2):
     """Appel IA genere (OpenAI si cle, sinon Groq — gratuit). Retourne le texte.
     Lève RuntimeError('not_configured') si aucune cle, sinon l'exception brute."""
+    return _ai_chat_messages(
+        [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+        temperature)
+
+
+def _ai_chat_messages(messages, temperature=0.2):
+    """Appel IA avec une liste COMPLETE de messages [{role, content}] (system,
+    user, assistant) — sert a la boucle multi-tours de l'assistant integre.
+    Meme selection de provider et memes retries que _ai_chat."""
     import urllib.request
     url = api_key = model = None
     openai_key = os.environ.get('OPENAI_API_KEY', '').strip()
@@ -3996,8 +4005,7 @@ def _ai_chat(prompt, system='Tu es un assistant interne.', temperature=0.2):
     if not api_key:
         raise RuntimeError('not_configured')
     data = json.dumps({
-        "model": model, "temperature": temperature,
-        "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        "model": model, "temperature": temperature, "messages": messages
     }).encode('utf-8')
     req = urllib.request.Request(
         url, data=data,
@@ -4203,6 +4211,570 @@ def ai_confirm_borrow(evid):
     except Exception:
         pass
     return jsonify({'ok': True, 'msg': f'{qty} x {eq.name} emprunté (prise le {pickup.strftime("%d/%m")}, retour le {rd.strftime("%d/%m")})'})
+
+
+# ═══════════ I A :  A S S I S T A N T   I N T E G R E ═══════════
+"""Assistant IA general : une page de chat (/assistant) ou l'utilisateur pose
+n'importe quelle question sur le site, et un AGENT qui peut EXECUTER des
+actions (emprunts, retours, evenements, reparations) en appelant des outils
+serves. Chaque outil est filtre (et re-verifie) selon les permissions de
+l'utilisateur — exactement les memes regles que le site lui-meme."""
+
+AGENT_MAX_TURNS = 6        # max d'appels d'outils par message utilisateur
+AGENT_MAX_HISTORY = 12     # messages d'historique renvoyes au modele
+AGENT_RATE_MAX = 10        # messages utilisateur max par fenetre
+AGENT_RATE_WINDOW = 60     # fenetre de rate-limit en secondes
+_agent_rate = {}           # user_id -> [timestamps des messages recents]
+
+
+def _agent_rate_ok(uid):
+    """Rate-limit simple en memoire : protege le quota gratuit Groq."""
+    import time
+    now = time.time()
+    ts = [t for t in _agent_rate.get(uid, []) if t > now - AGENT_RATE_WINDOW]
+    if len(ts) >= AGENT_RATE_MAX:
+        _agent_rate[uid] = ts
+        return False
+    ts.append(now)
+    _agent_rate[uid] = ts
+    return True
+
+
+def _agent_int(v, name):
+    """Parametre entier attendu ; ValueError sinon (message clair pour le modele)."""
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"Paramètre '{name}' invalide (nombre attendu).")
+
+
+def _agent_date(v, default=None):
+    """Parametre date 'YYYY-MM-DD' attendu ; None -> default ; ValueError sinon."""
+    if v is None or str(v).strip() == '':
+        return default
+    try:
+        return datetime.strptime(str(v).strip()[:10], '%Y-%m-%d').date()
+    except ValueError:
+        raise ValueError(f"Date invalide '{v}' (format attendu AAAA-MM-JJ).")
+
+
+# ── Outils de LECTURE (tous connectes) ──
+
+def _tool_search_equipment(p):
+    q = str(p.get('query', '') or '').strip()[:80]
+    try:
+        limit = int(p.get('limit', 8) or 8)
+    except (TypeError, ValueError):
+        limit = 8
+    limit = max(1, min(limit, 20))
+    qry = Equipment.query
+    if q:
+        like = f'%{q}%'
+        qry = qry.filter(db.or_(Equipment.name.ilike(like), Equipment.description.ilike(like),
+                                Equipment.reference.ilike(like), Equipment.specifications.ilike(like),
+                                Equipment.location.ilike(like)))
+    eqs = qry.order_by(Equipment.name).limit(limit).all()
+    today = today_tn()
+    return {'ok': True, 'count': len(eqs), 'items': [{
+        'id': e.id, 'name': e.name,
+        'category': e.category.name if e.category else '',
+        'total': e.total_quantity or 0,
+        'available_today': availability_on_date(e, today),
+        'in_repair': e.in_repair or 0, 'location': e.location or ''
+    } for e in eqs]}
+
+
+def _tool_get_equipment(p):
+    eq = db.session.get(Equipment, _agent_int(p.get('equipment_id'), 'equipment_id'))
+    if not eq:
+        return {'ok': False, 'error': "Matériel introuvable (id invalide). Utilise d'abord search_equipment."}
+    active = [b for b in eq.borrows if b.status in ('active', 'late')]
+    return {'ok': True, 'equipment': {
+        'id': eq.id, 'name': eq.name, 'reference': eq.reference or '',
+        'category': eq.category.name if eq.category else '',
+        'description': (eq.description or '')[:400],
+        'total': eq.total_quantity or 0,
+        'available_today': availability_on_date(eq, today_tn()),
+        'in_repair': eq.in_repair or 0, 'condition': eq.condition or '',
+        'location': eq.location or '',
+        'active_borrows': [{'id': b.id, 'quantity': b.quantity,
+                            'borrower': b.user.full_name if b.user else '',
+                            'return_date': b.expected_return_date.strftime('%d/%m/%Y') if b.expected_return_date else '',
+                            'event': b.event_name or ''} for b in active],
+    }}
+
+
+def _tool_check_availability(p):
+    eq = db.session.get(Equipment, _agent_int(p.get('equipment_id'), 'equipment_id'))
+    if not eq:
+        return {'ok': False, 'error': 'Matériel introuvable.'}
+    start = _agent_date(p.get('start_date'), today_tn())
+    end = _agent_date(p.get('end_date'), start)
+    if end < start:
+        return {'ok': False, 'error': 'end_date est avant start_date.'}
+    if (end - start).days > 120:
+        end = start + timedelta(days=120)
+    return {'ok': True, 'equipment': eq.name,
+            'period': f"{start.strftime('%d/%m/%Y')} → {end.strftime('%d/%m/%Y')}",
+            'min_available': min_availability_range(eq, start, end),
+            'available_today': availability_on_date(eq, today_tn())}
+
+
+def _tool_list_borrows(p):
+    status = str(p.get('status', 'active') or 'active').lower()
+    if status == 'outstanding':
+        statuses = ['active', 'late']
+    elif status == 'all':
+        statuses = ['active', 'late', 'returned']
+    elif status in ('active', 'late', 'returned'):
+        statuses = [status]
+    else:
+        statuses = ['active', 'late']
+    rows = Borrow.query.filter(Borrow.status.in_(statuses)) \
+                       .order_by(Borrow.expected_return_date).limit(20).all()
+    today = today_tn()
+    return {'ok': True, 'count': len(rows), 'items': [{
+        'id': b.id, 'equipment': b.equipment.name if b.equipment else '?',
+        'quantity': b.quantity, 'borrower': b.user.full_name if b.user else '',
+        'pickup_date': b.pickup_date.strftime('%d/%m/%Y') if b.pickup_date else '',
+        'return_date': b.expected_return_date.strftime('%d/%m/%Y') if b.expected_return_date else '',
+        'late': bool(b.status == 'late' or (b.expected_return_date and b.expected_return_date < today)),
+        'event': b.event_name or '', 'status': b.status,
+    } for b in rows]}
+
+
+def _tool_get_schedule(p):
+    start = _agent_date(p.get('date_from'), today_tn())
+    end = _agent_date(p.get('date_to'), start + timedelta(days=14))
+    if end < start:
+        return {'ok': False, 'error': 'date_to est avant date_from.'}
+    if (end - start).days > 60:
+        end = start + timedelta(days=60)
+    evts = Event.query.filter(Event.event_date <= end,
+                              db.or_(Event.end_date.is_(None), Event.end_date >= start)) \
+                      .order_by(Event.event_date, Event.start_time).all()
+    items = [{'id': e.id, 'title': e.title, 'dates': e.date_label(),
+              'start_time': e.start_time, 'end_time': e.end_time,
+              'location': e.location or '', 'status': e.status,
+              'client': e.client.name if e.client else ''} for e in evts[:30]]
+    return {'ok': True, 'count': len(items),
+            'period': f"{start.strftime('%d/%m/%Y')} → {end.strftime('%d/%m/%Y')}",
+            'items': items}
+
+
+def _tool_get_event(p):
+    evt = db.session.get(Event, _agent_int(p.get('event_id'), 'event_id'))
+    if not evt:
+        return {'ok': False, 'error': 'Événement introuvable (id invalide).'}
+    today = today_tn()
+    tasks = EventTask.query.filter_by(event_id=evt.id).all()
+    done = sum(1 for t in tasks if t.status == 'done')
+    overdue = sum(1 for t in tasks if t.status != 'done' and t.due_date and t.due_date < today)
+    borrows = Borrow.query.filter_by(event_id=evt.id).all()
+    return {'ok': True, 'event': {
+        'id': evt.id, 'title': evt.title, 'dates': evt.date_label(),
+        'start_time': evt.start_time, 'end_time': evt.end_time,
+        'location': evt.location or '', 'status': evt.status,
+        'client': evt.client.name if evt.client else '',
+        'description': (evt.description or '')[:500],
+        'assigned': [a.user.full_name for a in evt.assignments if a.user],
+        'tasks': {'total': len(tasks), 'done': done, 'overdue': overdue},
+        'borrows': [{'equipment': b.equipment.name if b.equipment else '?',
+                     'quantity': b.quantity, 'status': b.status,
+                     'return_date': b.expected_return_date.strftime('%d/%m/%Y') if b.expected_return_date else ''}
+                    for b in borrows],
+    }}
+
+
+def _tool_search_clients(p):
+    q = str(p.get('query', '') or '').strip()[:80]
+    qry = Client.query
+    if q:
+        like = f'%{q}%'
+        qry = qry.filter(db.or_(Client.name.ilike(like), Client.contact_person.ilike(like),
+                                Client.phone.ilike(like), Client.email.ilike(like)))
+    rows = qry.order_by(Client.name).limit(8).all()
+    return {'ok': True, 'count': len(rows), 'items': [{
+        'id': c.id, 'name': c.name, 'contact': c.contact_person or '',
+        'phone': c.phone or '', 'email': c.email or '',
+        'events': c.event_count(), 'last_event': str(c.last_event_date() or '—')
+    } for c in rows]}
+
+
+def _tool_get_stats(p):
+    today = today_tn()
+    units = db.session.query(db.func.coalesce(db.func.sum(Equipment.total_quantity), 0)).scalar() or 0
+    repair = db.session.query(db.func.coalesce(db.func.sum(Equipment.in_repair), 0)).scalar() or 0
+    return {'ok': True, 'stats': {
+        'articles': Equipment.query.count(),
+        'unites_totales': int(units),
+        'unites_en_reparation': int(repair),
+        'categories': Category.query.count(),
+        'emprunts_en_cours': Borrow.query.filter(Borrow.status.in_(['active', 'late'])).count(),
+        'emprunts_en_retard': Borrow.query.filter_by(status='late').count(),
+        'evenements_30_jours': Event.query.filter(Event.event_date >= today,
+                                                  Event.event_date <= today + timedelta(days=30)).count(),
+        'clients': Client.query.count(),
+        'date': today.strftime('%d/%m/%Y'),
+    }}
+
+
+# ── Outils d'ACTION (permission verifiee 2 fois : catalogue + execution) ──
+
+def _tool_create_borrow(p):
+    eq = db.session.get(Equipment, _agent_int(p.get('equipment_id'), 'equipment_id'))
+    if not eq:
+        return {'ok': False, 'error': 'Matériel introuvable (id invalide). Utilise search_equipment.'}
+    qty = _agent_int(p.get('quantity', 1), 'quantity')
+    if qty < 1 or qty > 999:
+        return {'ok': False, 'error': 'Quantité invalide (1 à 999).'}
+    pickup = _agent_date(p.get('pickup_date'), today_tn())
+    ret = _agent_date(p.get('return_date'))
+    if ret is None:
+        return {'ok': False, 'error': 'return_date obligatoire (AAAA-MM-JJ).'}
+    if ret < today_tn():
+        return {'ok': False, 'error': 'La date de retour est dans le passé.'}
+    if ret < pickup:
+        return {'ok': False, 'error': 'La date de retour doit être après la date de prise.'}
+    evt = None
+    if p.get('event_id'):
+        evt = db.session.get(Event, _agent_int(p.get('event_id'), 'event_id'))
+        if not evt:
+            return {'ok': False, 'error': 'Événement introuvable (event_id invalide).'}
+    min_avail = min_availability_range(eq, pickup, ret)
+    if qty > min_avail:
+        return {'ok': False, 'error': f"Stock insuffisant : il ne reste que {min_avail} disponible(s) "
+                                      f"du {pickup.strftime('%d/%m')} au {ret.strftime('%d/%m')}."}
+    b = Borrow(user_id=current_user.id, equipment_id=eq.id, quantity=qty,
+               expected_return_date=ret, pickup_date=pickup,
+               event_id=evt.id if evt else None,
+               event_name=evt.title if evt else str(p.get('event_name', '') or '').strip()[:200],
+               notes=str(p.get('notes', '') or '').strip()[:500])
+    db.session.add(b)
+    db.session.commit()
+    update_availability(eq.id)
+    log_action('borrow', f'Emprunt de {qty}x {eq.name} via assistant', eq.name, qty)
+    try:
+        notify_user(current_user.id, '📤 Emprunt via assistant',
+                    f'{qty}x {eq.name} — prise le {pickup.strftime("%d/%m/%Y")}, retour le {ret.strftime("%d/%m/%Y")}.',
+                    f'/equipment/{eq.id}')
+    except Exception:
+        pass
+    return {'ok': True, 'borrow_id': b.id,
+            'message': f'{qty} x {eq.name} emprunté(s) — prise le {pickup.strftime("%d/%m/%Y")}, '
+                       f'retour le {ret.strftime("%d/%m/%Y")}'
+                       + (f' (pour « {evt.title} »).' if evt else '.')}
+
+
+def _tool_return_borrow(p):
+    b = db.session.get(Borrow, _agent_int(p.get('borrow_id'), 'borrow_id'))
+    if not b or b.status not in ('active', 'late'):
+        return {'ok': False, 'error': 'Emprunt introuvable ou déjà retourné.'}
+    if b.user_id != current_user.id and not current_user.has_permission('manage_users'):
+        return {'ok': False, 'error': 'Vous ne pouvez retourner que vos propres emprunts.'}
+    try:
+        repair_qty = int(p.get('repair_qty', 0) or 0)
+    except (TypeError, ValueError):
+        repair_qty = 0
+    total = b.quantity or 0
+    if repair_qty < 0 or repair_qty > total:
+        repair_qty = 0
+    ready = total - repair_qty
+    eq = b.equipment
+    if eq and repair_qty > 0:
+        eq.in_repair = (eq.in_repair or 0) + repair_qty
+    b.status = 'returned'
+    b.actual_return_date = tunisia_now()
+    db.session.commit()
+    if eq:
+        update_availability(eq.id)
+        log_action('return', f'Retour de {total}x {eq.name} via assistant ({ready} propres, {repair_qty} en réparation)',
+                   eq.name, total)
+        msg = f'{eq.name} retourné : {ready} propre(s) et prêt(s), {repair_qty} en réparation.'
+    else:
+        msg = f'Emprunt #{b.id} retourné ({ready} propre(s), {repair_qty} en réparation).'
+    return {'ok': True, 'message': msg}
+
+
+def _tool_create_event(p):
+    title = str(p.get('title', '') or '').strip()[:200]
+    if not title:
+        return {'ok': False, 'error': 'Titre obligatoire.'}
+    ed = _agent_date(p.get('event_date'))
+    if ed is None:
+        return {'ok': False, 'error': 'event_date obligatoire (AAAA-MM-JJ).'}
+    ed_end = _agent_date(p.get('end_date'), ed)
+    if ed_end < ed:
+        return {'ok': False, 'error': "La date de fin doit être après (ou égale à) la date de début."}
+    st = str(p.get('start_time', '08:00') or '08:00').strip()[:5]
+    et = str(p.get('end_time', '17:00') or '17:00').strip()[:5]
+    evt = Event(title=title, description=str(p.get('description', '') or '')[:2000],
+                event_date=ed, end_date=ed_end, start_time=st, end_time=et,
+                location=str(p.get('location', '') or '').strip()[:200],
+                created_by=current_user.id)
+    db.session.add(evt)
+    db.session.flush()
+    try:
+        create_default_event_tasks(evt, current_user.id)
+    except Exception:
+        pass
+    db.session.commit()
+    log_action('create_event', f'Evenement "{title}" cree via assistant {evt.date_label()}')
+    return {'ok': True, 'event_id': evt.id,
+            'message': f'Événement « {title} » créé {evt.date_label()} ({st} → {et})'
+                       + (f' — lieu : {evt.location}.' if evt.location else '.')}
+
+
+def _tool_report_repair(p):
+    eq = db.session.get(Equipment, _agent_int(p.get('equipment_id'), 'equipment_id'))
+    if not eq:
+        return {'ok': False, 'error': 'Matériel introuvable (id invalide).'}
+    try:
+        qty = int(p.get('quantity', 1))
+    except (TypeError, ValueError):
+        raise ValueError("Paramètre 'quantity' invalide (nombre attendu).")
+    if qty < 1:
+        return {'ok': False, 'error': "Indique au moins 1 unité à réparer."}
+    if qty > (eq.total_quantity or 0):
+        qty = eq.total_quantity or 1
+    eq.in_repair = (eq.in_repair or 0) + qty
+    db.session.commit()
+    update_availability(eq.id)
+    log_action('report_repair', f'{qty}x {eq.name} signale(s) en reparation via assistant', eq.name, qty)
+    return {'ok': True, 'message': f'🔧 {qty} unité(s) de {eq.name} passée(s) en réparation.'}
+
+
+def _tool_mark_repaired(p):
+    eq = db.session.get(Equipment, _agent_int(p.get('equipment_id'), 'equipment_id'))
+    if not eq:
+        return {'ok': False, 'error': 'Matériel introuvable (id invalide).'}
+    try:
+        qty = int(p.get('quantity', 1))
+    except (TypeError, ValueError):
+        raise ValueError("Paramètre 'quantity' invalide (nombre attendu).")
+    if qty <= 0 or qty > (eq.in_repair or 0):
+        return {'ok': False, 'error': f"Quantité invalide (max {eq.in_repair or 0} en réparation)."}
+    eq.in_repair -= qty
+    db.session.commit()
+    update_availability(eq.id)
+    log_action('return', f'{qty}x {eq.name} repare(s) et remis en stock via assistant', eq.name, qty)
+    return {'ok': True, 'message': f'{qty} unité(s) de {eq.name} réparée(s) et remise(s) en stock.'}
+
+
+def _agent_tool_catalog():
+    """Outils proposés au modele, filtres selon les permissions de l'utilisateur."""
+    tools = [
+        {'name': 'search_equipment', 'label': 'Recherche matériel', 'perm': None,
+         'description': "Cherche un article du dépôt (nom, catégorie, référence, emplacement). Retourne id, quantités, disponibilité du jour, réparations.",
+         'params': "query (texte), limit (optionnel, 1-20)", 'fn': _tool_search_equipment},
+        {'name': 'get_equipment', 'label': 'Fiche matériel', 'perm': None,
+         'description': "Détail complet d'un article par id : quantités, emprunts en cours, état, localisation.",
+         'params': "equipment_id (nombre)", 'fn': _tool_get_equipment},
+        {'name': 'check_availability', 'label': 'Vérifie disponibilité', 'perm': None,
+         'description': "Disponibilité MINIMUM d'un article sur une période (tient compte des emprunts et réparations).",
+         'params': "equipment_id (nombre), start_date (AAAA-MM-JJ, defaut aujourd'hui), end_date (AAAA-MM-JJ, defaut = start)", 'fn': _tool_check_availability},
+        {'name': 'list_borrows', 'label': 'Liste emprunts', 'perm': None,
+         'description': "Liste des emprunts : en cours, en retard, retournés ou tous.",
+         'params': "status (optionnel : 'active' defaut, 'late', 'returned', 'all')", 'fn': _tool_list_borrows},
+        {'name': 'get_schedule', 'label': 'Consulte planning', 'perm': None,
+         'description': "Événements du planning sur une période (id, titre, dates, horaires, lieu, client, statut).",
+         'params': "date_from (AAAA-MM-JJ, defaut aujourd'hui), date_to (AAAA-MM-JJ, defaut +14 jours, max 60)", 'fn': _tool_get_schedule},
+        {'name': 'get_event', 'label': 'Fiche événement', 'perm': None,
+         'description': "Détail d'un événement : équipe assignée, checklist (fait/en retard), matériel emprunté, notes.",
+         'params': "event_id (nombre)", 'fn': _tool_get_event},
+        {'name': 'search_clients', 'label': 'Recherche client', 'perm': ('manage_clients', 'manage_schedule'),
+         'description': "Cherche une fiche client (nom, contact, téléphone, email).",
+         'params': "query (texte)", 'fn': _tool_search_clients},
+        {'name': 'get_stats', 'label': 'Statistiques dépôt', 'perm': ('view_logs', 'manage_equipment', 'manage_schedule'),
+         'description': "Chiffres clés du dépôt : articles, unités, réparations, emprunts, événements à 30 jours, clients.",
+         'params': "aucun", 'fn': _tool_get_stats},
+        {'name': 'create_borrow', 'label': 'Crée un emprunt', 'perm': ('borrow_equipment',),
+         'description': "Emprunte du matériel (vérifie la disponibilité sur la période). Nécessite equipment_id, quantity, return_date.",
+         'params': "equipment_id (nombre), quantity (nombre), return_date (AAAA-MM-JJ), pickup_date (AAAA-MM-JJ, defaut aujourd'hui), event_id (optionnel), event_name (optionnel), notes (optionnel)", 'fn': _tool_create_borrow},
+        {'name': 'return_borrow', 'label': 'Enregistre un retour', 'perm': ('return_equipment',),
+         'description': "Marque un emprunt comme retourné, avec éventuellement des unités à mettre en réparation.",
+         'params': "borrow_id (nombre), repair_qty (optionnel, 0 par defaut)", 'fn': _tool_return_borrow},
+        {'name': 'create_event', 'label': 'Crée un événement', 'perm': ('schedule_create', 'manage_schedule'),
+         'description': "Crée un événement dans le planning (checklist par défaut générée automatiquement).",
+         'params': "title (texte), event_date (AAAA-MM-JJ), end_date (optionnel), start_time (HH:MM, defaut 08:00), end_time (HH:MM, defaut 17:00), location (optionnel), description (optionnel)", 'fn': _tool_create_event},
+        {'name': 'report_repair', 'label': 'Signale en réparation', 'perm': ('repair_stock', 'manage_equipment'),
+         'description': "Passe des unités d'un article en réparation (les retire de la disponibilité).",
+         'params': "equipment_id (nombre), quantity (nombre >= 1)", 'fn': _tool_report_repair},
+        {'name': 'mark_repaired', 'label': 'Remet en stock', 'perm': ('repair_stock', 'manage_equipment'),
+         'description': "Remet en stock des unités qui étaient en réparation.",
+         'params': "equipment_id (nombre), quantity (nombre >= 1)", 'fn': _tool_mark_repaired},
+    ]
+    return [t for t in tools if t['perm'] is None or has_perm(*t['perm'])]
+
+
+def _agent_system_prompt(tools):
+    """Prompt system de l'agent : contexte + protocole JSON + catalogue d'outils."""
+    today = today_tn()
+    jours = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche']
+    tools_block = '\n'.join(f"- {t['name']} : {t['description']} | paramètres : {t['params']}"
+                            for t in tools) or "(aucun outil disponible — réponds en texte)"
+    return f"""Tu es l'assistant IA intégré d'Imagine Inventory, le logiciel de gestion du dépôt de matériel d'Imagine Events Tunisia (Tunisie).
+Date du jour : {jours[today.weekday()]} {today.strftime('%d/%m/%Y')} (heure de Tunisie).
+Utilisateur : {current_user.full_name}, rôle « {current_user.role_name} ».
+
+Tu disposes d'OUTILS qui lisent et modifient la VRAIE base de données du site.
+
+PROTOCOLE — réponds UNIQUEMENT avec un objet JSON valide, rien d'autre :
+- Appeler un outil : {{"tool": "nom_de_l_outil", "params": {{...}}}}
+- Répondre à l'utilisateur : {{"reply": "ta réponse en français"}}
+
+OUTILS DISPONIBLES POUR TOI :
+{tools_block}
+
+RÈGLES :
+1. N'invente JAMAIS de données : pour le stock, les disponibilités, le planning, les emprunts, les clients ou les statistiques, utilise les outils.
+2. Un seul appel d'outil à la fois.
+3. Actions (emprunter, retourner, créer un événement, réparations) : si la demande est explicite et complète, exécute-la directement. S'il manque une information essentielle (article, quantité, date), réponds avec reply pour demander cette information.
+4. Si un outil renvoie ok:false (permission refusée, stock insuffisant, id invalide…), explique-le clairement à l'utilisateur et propose la suite.
+5. Après un résultat d'outil, fais TOUJOURS une réponse finale (reply) qui résume ce qui a été trouvé ou fait — jamais de JSON brut à l'écran.
+6. Réponds en français, ton professionnel et concis, listes à puces si utile, dates en JJ/MM/AAAA.
+7. Hors périmètre des outils (aide sur l'usage du site, questions sans rapport avec le dépôt), réponds directement avec reply.
+8. Tu ne modifies la base QUE via les outils listés ci-dessus."""
+
+
+def _agent_parse(text):
+    """Décide : {'type':'tool',...} / {'type':'reply',...} / None (texte libre)."""
+    t = (text or '').strip()
+    if t.startswith('```'):
+        t = t.strip('`').strip()
+        if t[:4].lower() == 'json':
+            t = t[4:].strip()
+    i, j = t.find('{'), t.rfind('}')
+    if i == -1 or j <= i:
+        return None
+    try:
+        obj = json.loads(t[i:j + 1])
+    except Exception:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if 'tool' in obj:
+        return {'type': 'tool', 'tool': str(obj.get('tool') or ''),
+                'params': obj.get('params') if isinstance(obj.get('params'), dict) else {}}
+    if 'reply' in obj:
+        return {'type': 'reply', 'reply': str(obj.get('reply') or '')}
+    return None
+
+
+def _agent_exec(name, params):
+    """Exécute un outil (permission re-vérifiée). Retourne (resultat_dict, label)."""
+    for t in _agent_tool_catalog():
+        if t['name'] != name:
+            continue
+        if t['perm'] is not None and not has_perm(*t['perm']):
+            return {'ok': False, 'error': 'Permission refusée pour cette action.'}, t['label']
+        try:
+            res = t['fn'](params or {})
+        except ValueError as e:
+            db.session.rollback()
+            res = {'ok': False, 'error': str(e)}
+        except Exception as e:
+            db.session.rollback()
+            print(f'[AGENT outil {name}] {type(e).__name__}: {e}')
+            res = {'ok': False, 'error': f'Erreur interne ({type(e).__name__}).'}
+        if not isinstance(res, dict):
+            res = {'ok': True, 'result': str(res)[:500]}
+        return res, t['label']
+    return {'ok': False, 'error': f'Outil inconnu : {name}'}, name
+
+
+def _agent_run(message, history):
+    """Boucle de l'agent : appels IA successifs jusqu'à une réponse finale
+    (max AGENT_MAX_TURNS appels d'outils). Lève RuntimeError('not_configured')."""
+    if not ai_provider():
+        raise RuntimeError('not_configured')
+    tools = _agent_tool_catalog()
+    msgs = [{'role': 'system', 'content': _agent_system_prompt(tools)}]
+    for h in (history or [])[-AGENT_MAX_HISTORY:]:
+        if not isinstance(h, dict):
+            continue
+        role = h.get('role')
+        if role not in ('user', 'assistant'):
+            continue
+        content = str(h.get('content') or '').strip()[:4000]
+        if content:
+            msgs.append({'role': role, 'content': content})
+    msgs.append({'role': 'user', 'content': message})
+    steps = []
+    for _ in range(AGENT_MAX_TURNS):
+        text = _ai_chat_messages(msgs, temperature=0.3) or ''
+        decision = _agent_parse(text)
+        if decision and decision['type'] == 'tool':
+            if not any(t['name'] == decision['tool'] for t in tools):
+                msgs.append({'role': 'user',
+                             'content': f"Erreur : outil '{decision['tool']}' inconnu ou non autorisé pour ce compte. "
+                                        "Utilise uniquement la liste des outils, ou réponds directement avec reply."})
+                continue
+            res, label = _agent_exec(decision['tool'], decision['params'])
+            steps.append({'tool': decision['tool'], 'label': label, 'ok': bool(res.get('ok', True))})
+            msgs.append({'role': 'assistant', 'content': text[:2000]})
+            msgs.append({'role': 'user',
+                         'content': f"RÉSULTAT DE L'OUTIL {decision['tool']} :\n"
+                                    f"{json.dumps(res, ensure_ascii=False)[:4000]}\n\n"
+                                    "Poursuis : appelle un autre outil si nécessaire, "
+                                    "sinon réponds à l'utilisateur avec reply."})
+            continue
+        if decision and decision['type'] == 'reply':
+            return {'reply': decision['reply'], 'steps': steps}
+        # Reponse en texte libre (hors protocole) : on l'assume telle quelle.
+        return {'reply': text.strip() or "Désolé, je n'ai pas compris. Reformule ta demande.", 'steps': steps}
+    return {'reply': "J'ai atteint la limite d'actions de cette demande. "
+                     "Reformule-la ou demande-moi simplement le résultat.", 'steps': steps}
+
+
+@app.route('/assistant')
+@login_required
+def assistant_page():
+    """Page de l'assistant IA (chat + actions)."""
+    if is_pending_user():
+        flash('Votre compte est en attente de validation.', 'error')
+        return redirect(url_for('dashboard'))
+    return render_template('assistant.html', tools=_agent_tool_catalog(),
+                           ai_ready=ai_configured(), provider=ai_provider())
+
+
+@app.route('/api/ai/agent', methods=['POST'])
+@login_required
+def api_agent_chat():
+    """Message -> boucle de l'agent (outils + réponses). JSON in / JSON out."""
+    if is_pending_user():
+        return jsonify({'error': 'Compte en attente de validation.'}), 403
+    data = request.get_json(silent=True) or {}
+    message = str(data.get('message') or '').strip()[:2000]
+    if not message:
+        return jsonify({'error': 'Message vide.'}), 400
+    if not ai_configured():
+        return jsonify({'error': "L'assistant IA n'est pas encore configuré : ajoute la variable "
+                                 "GROQ_API_KEY (gratuite, sans carte — console.groq.com/keys) dans les "
+                                 "Environment variables de Render, puis réessaie."}), 503
+    if not _agent_rate_ok(current_user.id):
+        return jsonify({'error': 'Trop de messages en peu de temps (limite anti-abus). '
+                                 'Attends une minute puis réessaie.'}), 429
+    history = data.get('history') if isinstance(data.get('history'), list) else []
+    try:
+        result = _agent_run(message, history)
+    except RuntimeError as e:
+        if str(e) == 'not_configured':
+            return jsonify({'error': "IA non configurée : ajoute GROQ_API_KEY (gratuite — console.groq.com/keys) "
+                                     "dans les variables d'environnement de Render."}), 503
+        print(f'[AGENT] RuntimeError: {e}')
+        return jsonify({'error': 'Service IA indisponible. Réessaie dans quelques secondes.'}), 502
+    except Exception as e:
+        msg = str(e)
+        if '429' in msg or 'Too Many' in msg:
+            return jsonify({'error': "Limite du plan gratuit Groq atteinte. Attends 30 secondes et réessaie."}), 429
+        try:
+            db.session.rollback()
+        except Exception:
+            pass
+        print(f'[AGENT] {type(e).__name__}: {msg[:300]}')
+        return jsonify({'error': f"Erreur IA : {msg[:150]}"}), 502
+    return jsonify(result)
 
 
 # ═══════════ N E W :  N O T I F I C A T I O N S ═══════════
