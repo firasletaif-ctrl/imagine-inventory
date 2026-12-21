@@ -4389,22 +4389,64 @@ def _tool_list_borrows(p):
 
 
 def _tool_get_schedule(p):
-    start = _agent_date(p.get('date_from'), today_tn())
-    end = _agent_date(p.get('date_to'), start + timedelta(days=14))
+    """Planning sur une periode. period : 'upcoming' (defaut, avenir),
+    'past' (90 derniers jours), 'all' (-90j a +30j) — ou dates explicites
+    date_from / date_to. Permet de lire CE QUI S'EST PASSE."""
+    today = today_tn()
+    period = str(p.get('period', '') or '').strip().lower()
+    if p.get('date_from') or p.get('date_to'):
+        start = _agent_date(p.get('date_from'), today)
+        end = _agent_date(p.get('date_to'), start + timedelta(days=14))
+    elif period == 'past':
+        start, end = today - timedelta(days=90), today
+    elif period == 'all':
+        start, end = today - timedelta(days=90), today + timedelta(days=30)
+    else:  # 'upcoming' ou defaut
+        start, end = today, today + timedelta(days=14)
     if end < start:
         return {'ok': False, 'error': 'date_to est avant date_from.'}
-    if (end - start).days > 60:
-        end = start + timedelta(days=60)
+    if (end - start).days > 366:
+        end = start + timedelta(days=366)
     evts = Event.query.filter(Event.event_date <= end,
-                              db.or_(Event.end_date.is_(None), Event.end_date >= start)) \
-                      .order_by(Event.event_date, Event.start_time).all()
+                              db.or_(Event.end_date.is_(None), Event.end_date >= start))
+    # Periode passee : du plus recent au plus ancien (ce qui s'est passe en premier).
+    evts = evts.order_by(Event.event_date.desc() if period == 'past'
+                         else Event.event_date.asc(), Event.start_time)
     items = [{'id': e.id, 'title': e.title, 'dates': e.date_label(),
               'start_time': e.start_time, 'end_time': e.end_time,
               'location': e.location or '', 'status': e.status,
               'client': e.client.name if e.client else ''} for e in evts[:30]]
     return {'ok': True, 'count': len(items),
-            'period': f"{start.strftime('%d/%m/%Y')} → {end.strftime('%d/%m/%Y')}",
+            'period': f"{start.strftime('%d/%m/%Y')} → {end.strftime('%d/%m/%Y')}"
+                      + (' (PASSÉ)' if period == 'past' else ''),
             'items': items}
+
+
+def _tool_get_activity_logs(p):
+    """Journal d'activite : CE QUI S'EST PASSE (emprunts, retours, creations,
+    suppressions...). Pour repondre aux questions sur l'historique."""
+    try:
+        days = int(p.get('days', 30) or 30)
+    except (TypeError, ValueError):
+        days = 30
+    days = max(1, min(days, 365))
+    since = tunisia_now() - timedelta(days=days)
+    qry = ActivityLog.query.filter(ActivityLog.timestamp >= since)
+    action = str(p.get('action') or '').strip()
+    if action:
+        qry = qry.filter(ActivityLog.action.ilike(f'%{action}%'))
+    rows = qry.order_by(ActivityLog.timestamp.desc()).limit(30).all()
+    names = {}
+    for r in rows:
+        if r.user_id and r.user_id not in names:
+            u = db.session.get(User, r.user_id)
+            names[r.user_id] = u.full_name if u else f'#{r.user_id}'
+    return {'ok': True, 'count': len(rows),
+            'period': f'derniers {days} jours',
+            'items': [{'when': r.timestamp.strftime('%d/%m/%Y %H:%M') if r.timestamp else '',
+                       'who': names.get(r.user_id, 'système'),
+                       'action': r.action,
+                       'what': (r.description or '')[:200]} for r in rows]}
 
 
 def _tool_get_event(p):
@@ -4691,8 +4733,11 @@ def _agent_tool_catalog():
          'description': "Liste des emprunts : en cours, en retard, retournés ou tous.",
          'params': "status (optionnel : 'active' defaut, 'late', 'returned', 'all')", 'fn': _tool_list_borrows},
         {'name': 'get_schedule', 'label': 'Consulte planning', 'perm': None,
-         'description': "Événements du planning sur une période (id, titre, dates, horaires, lieu, client, statut).",
-         'params': "date_from (AAAA-MM-JJ, defaut aujourd'hui), date_to (AAAA-MM-JJ, defaut +14 jours, max 60)", 'fn': _tool_get_schedule},
+         'description': "Événements du planning sur une période (id, titre, dates, horaires, lieu, client, statut). OBLIGATOIRE pour toute question sur des événements. period: 'past' = les 90 derniers jours (ce qui S'EST PASSE), 'upcoming' = avenir (defaut), 'all' = passe+avenir.",
+         'params': "period ('upcoming' defaut | 'past' | 'all') OU date_from (AAAA-MM-JJ) + date_to (AAAA-MM-JJ)", 'fn': _tool_get_schedule},
+        {'name': 'get_activity_logs', 'label': 'Historique des actions', 'perm': ('view_logs',),
+         'description': "Journal de tout ce qui S'EST PASSE sur le site : emprunts, retours, créations, suppressions, connexions… (date, qui, quoi). Pour répondre aux questions sur l'historique / le passé.",
+         'params': "days (optionnel, 1-365, defaut 30), action (optionnel, filtre texte)", 'fn': _tool_get_activity_logs},
         {'name': 'get_event', 'label': 'Fiche événement', 'perm': None,
          'description': "Détail d'un événement : équipe assignée, checklist (fait/en retard), matériel emprunté, notes.",
          'params': "event_id (nombre)", 'fn': _tool_get_event},
@@ -4759,7 +4804,8 @@ RÈGLES :
 6. Réponds en français, ton professionnel et concis, listes à puces si utile, dates en JJ/MM/AAAA.
 7. Hors périmètre des outils (aide sur l'usage du site, questions sans rapport avec le dépôt), réponds directement avec reply.
 8. Tu ne modifies la base QUE via les outils listés ci-dessus.
-9. PERSONNALISATION : appelle l'utilisateur par son prénom « {first_name} » — salue-le avec à l'accueil et emploie-le naturellement quand c'est pertinent (jamais de façon forcée). Traite chaque utilisateur selon SON rôle (les permissions varient d'un compte à l'autre)."""
+9. PERSONNALISATION : appelle l'utilisateur par son prénom « {first_name} » — salue-le avec à l'accueil et emploie-le naturellement quand c'est pertinent (jamais de façon forcée). Traite chaque utilisateur selon SON rôle (les permissions varient d'un compte à l'autre).
+10. LE PASSÉ ET LES RÉSULTATS VIDES : get_schedule ne voit que l'avenir par DÉFAUT — pour ce qui s'est passé (« a eu lieu », événements passés, historique), appelle get_schedule avec period: "past" (90 derniers jours) ou "all", et get_activity_logs pour l'historique des actions. Si un outil ne retourne RIEN, réponds exactement « aucun enregistré pour cette période » — n'invente JAMAIS d'événements, de dates ou de noms pour remplir le vide, et ne prétends jamais avoir vérifié quelque chose que tu n'as pas appelé via un outil CE tour."""
 
 
 def _agent_parse(text):
@@ -4808,21 +4854,48 @@ def _agent_exec(name, params):
     return {'ok': False, 'error': f'Outil inconnu : {name}'}, name
 
 
-def _agent_reply_is_fake_list(reply, steps):
-    """Detecte une 'liste de materiel' produite SANS AUCUN appel d'outil dans le
-    tour : dans ce cas les donnees viennent de la memoire du modele = inventees
-    (les vraies reponses passent toujours par un resultat d'outil)."""
+_DATA_Q_KEYWORDS = (
+    'événement', 'evenement', 'événements', 'evenements', 'planning', 'calendrier',
+    'matériel', 'materiel', 'matériels', 'materiels', 'stock', 'emprunt', 'emprunts',
+    'retour', 'retours', 'client', 'clients', 'unité', 'unite', 'unités', 'unites',
+    'quantité', 'quantite', 'quantités', 'quantites', 'réparation', 'reparation',
+    'réparations', 'reparations', 'statist', 'disponible', 'dispo', 'inventaire',
+    'liste', 'combien', 'quel', 'quelle', 'quels', 'quelles', 'passé', 'passe',
+    'historique', 'semaine', 'mois', 'année', 'annee', 'eu lieu', 's\'est passé',
+    "s'est passe", 'journal', 'activité', 'activite',
+)
+
+
+def _agent_reply_is_unverified(reply, steps, question):
+    """Detecte des donnees factuelles (articles, dates, evenements, quantites)
+    produites SANS AUCUN appel d'outil dans le tour : elles viennent de la
+    memoire du modele = inventees. Les vraies reponses passent toujours par un
+    resultat d'outil. Seule active si la QUESTION portait sur des donnees
+    (l'aide generique sans outil reste libre)."""
     if steps or not reply:
         return False  # au moins un outil appele -> donnees issues de la base
+    q = (question or '').lower()
+    if not any(k in q for k in _DATA_Q_KEYWORDS):
+        return False  # question hors donnees : pas de blocage
+    import re
+    low = reply.lower()
+    # Liens de fiches materiel : jamais fournis par les outils
     if reply.count('/equipment/') >= 3:
-        return True   # liste de liens fiches materiel jamais fournie par les outils
-    items = [l.strip() for l in reply.split('\n')
-             if l.strip()[:2] in ('- ', '* ', '• ')]
-    if len(items) < 6:
-        return False
-    with_qty = [l for l in items
-                if any(c.isdigit() for c in l) and 'unit' in l.lower()]
-    return len(with_qty) >= 4
+        return True
+    dates = re.findall(r'\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b', reply)
+    bullets = [l.strip() for l in reply.split('\n')
+               if l.strip()[:2] in ('- ', '* ', '• ')]
+    units = sum(1 for l in bullets
+                if any(c.isdigit() for c in l) and 'unit' in l.lower())
+    if units >= 4:                       # liste de quantites fausse
+        return True
+    if len(bullets) >= 3 and (dates or units >= 2):   # liste d'evenements/dates
+        return True
+    if len(dates) >= 2 and any(w in low for w in
+                               ('événement', 'evenement', 'a eu lieu', 'eu lieu',
+                                'passé', 'passe', 'planning', 'a été', 'a ete')):
+        return True
+    return False
 
 
 def _agent_run(message, history):
@@ -4865,18 +4938,21 @@ def _agent_run(message, history):
         # ── Reponse finale (protocole reply, ou texte libre hors protocole) ──
         reply = decision['reply'] if (decision and decision['type'] == 'reply') \
             else (text.strip() or "Désolé, je n'ai pas compris. Reformule ta demande.")
-        # Garde-fou anti-hallucination : une liste de materiel SANS outil est
-        # rejetee UNE fois, le modele est oblige de repasser par la base.
-        if not warned and _agent_reply_is_fake_list(reply, steps):
+        # Garde-fou anti-hallucination : des donnees factuelles SANS outil sont
+        # rejetees UNE fois, le modele est oblige de repasser par la base.
+        if not warned and _agent_reply_is_unverified(reply, steps, message):
             warned = True
             msgs.append({'role': 'assistant', 'content': text[:2000]})
             msgs.append({'role': 'user',
-                         'content': "RÈGLE NON RESPECTÉE : tu viens de lister du matériel "
-                                    "(noms, quantités ou liens) SANS AUCUN appel d'outil dans ce tour. "
-                                    "C'est interdit — ces données seraient inventées. Tu DOIS appeler "
-                                    "search_equipment (avec limit: 100 si on te demande tout) pour obtenir "
-                                    "les vraies données de la base, puis répondre avec reply. "
-                                    "N'invente jamais de noms, quantités, ids ou liens."})
+                         'content': "RÈGLE NON RESPECTÉE : tu viens d'affirmer des données concrètes "
+                                    "(articles, dates, événements, quantités, liens) SANS AUCUN appel "
+                                    "d'outil dans ce tour. C'est interdit — ces informations seraient "
+                                    "inventées. Tu DOIS appeler l'outil adapté pour obtenir les vraies "
+                                    "données de la base : search_equipment (limit: 100 pour tout lister), "
+                                    "get_schedule (period: 'past' pour le passé, 'upcoming' pour l'avenir), "
+                                    "get_event, list_borrows, get_activity_logs… puis répondre avec reply. "
+                                    "N'invente jamais de noms, dates, quantités, ids ou liens — et si un "
+                                    "outil ne retourne RIEN, dis « rien d'enregistré pour cette période »."})
             continue
         return {'reply': reply, 'steps': steps}
     return {'reply': "J'ai atteint la limite d'actions de cette demande. "
