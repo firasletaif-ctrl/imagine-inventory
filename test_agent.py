@@ -27,7 +27,10 @@ check(r.status_code == 200, 'GET /assistant -> 200')
 html = r.data.decode('utf-8')
 check('Assistant IA' in html, 'titre présent')
 check('agForm' in html and 'agMsgs' in html, 'markup du chat présent')
-check('smart_toy' in open('templates/base.html', encoding='utf-8').read(), 'lien sidebar présent')
+base_html = open('templates/base.html', encoding='utf-8').read()
+check('smart_toy' in base_html, 'lien sidebar présent')
+check(base_html.find('assistant_page') < base_html.find('Stock &amp; matériel'),
+      'lien assistant EN HAUT de la sidebar (pas dans Administration)')
 
 # ── 3. Outils disponibles (admin = tout) ──
 with A.app.test_request_context('/assistant'):
@@ -35,8 +38,26 @@ with A.app.test_request_context('/assistant'):
     admin = A.User.query.filter_by(email='admin@imagine-events.com').first()
     login_user(admin)
     names = [t['name'] for t in A._agent_tool_catalog()]
-    check(len(names) == 13, f'admin: 13 outils (obtenu {len(names)})')
+    check(len(names) == 15, f'admin: 15 outils (obtenu {len(names)})')
     check('create_event' in names and 'create_borrow' in names, 'actions présentes pour admin')
+    check('get_db_structure' in names and 'query_table' in names, 'admin: outils base de données présents')
+
+# ── 3bis. Outils technique : structure + lecture de table ──
+with A.app.app_context():
+    res = A._tool_get_db_structure({})
+    tnames = [l.split('TABLE ')[1].split(' —')[0] for l in res['structure']]
+    check(res['ok'] and 'equipment' in tnames and 'users' in tnames,
+          f'structure: tables métier + techniques ({res["nb_tables"]} tables)')
+    eq_line = next(l for l in res['structure'] if l.startswith('TABLE equipment '))
+    check('name:' in eq_line and 'ligne(s)' in eq_line, 'structure: colonnes/types + tailles')
+    check('password' not in eq_line, 'structure: password exclu')
+    one = A._tool_get_db_structure({'table': 'borrows'})
+    check(one['ok'] and one['nb_tables'] == 1 and 'quantity' in one['structure'][0],
+          "structure: détail d'une seule table")
+    q = A._tool_query_table({'table': 'users', 'limit': 5})
+    check(q['ok'] and q['count'] >= 2, f'query_table: lignes users ({q.get("count")})')
+    check(all('password_hash' not in r for r in q['rows']), 'query_table: password_hash exclu')
+    check(all(isinstance(r.get('email'), str) for r in q['rows']), 'query_table: colonnes lisibles')
 
 # ── 4. Sans clé API -> 503 clair ──
 key = os.environ.pop('GROQ_API_KEY')
@@ -123,6 +144,7 @@ with A.app.test_request_context('/assistant'):
     names = [t['name'] for t in A._agent_tool_catalog()]
     check('create_borrow' in names and 'return_borrow' in names, 'staff: outils emprunt/retour')
     check('create_event' not in names and 'get_stats' not in names, 'staff: pas de create_event/get_stats')
+    check('get_db_structure' not in names and 'query_table' not in names, 'staff: pas d\'accès base technique')
 # l'agent tente create_event avec un Staff -> refusé, jamais exécuté
 with A.app.app_context():
     n_events_before = A.Event.query.count()
