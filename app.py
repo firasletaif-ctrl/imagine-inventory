@@ -4419,6 +4419,75 @@ def _tool_get_stats(p):
     }}
 
 
+def _tool_get_db_structure(p):
+    """Structure technique de la base : tables, colonnes (types), tailles (lignes).
+    Vue d'ensemble, ou detail d'UNE table si 'table' est fourni."""
+    only = str(p.get('table') or '').strip()
+    tables = list(db.metadata.sorted_tables)
+    if only:
+        tables = [t for t in tables if t.name == only]
+        if not tables:
+            return {'ok': False,
+                    'error': f"Table inconnue : {only}. Demande d'abord get_db_structure sans paramètre."}
+    lines = []
+    for t in tables:
+        try:
+            n = db.session.query(db.func.count()).select_from(t).scalar()
+        except Exception:
+            db.session.rollback()
+            n = None
+        col_parts = []
+        for c in t.columns:
+            if 'password' in c.name or 'secret' in c.name:
+                continue  # jamais de colonne sensible
+            if isinstance(c.type, db.LargeBinary) or 'BLOB' in str(c.type).upper() \
+                    or 'BINARY' in str(c.type).upper():
+                continue  # binaire non serialisable
+            mark = ' (PK)' if c.primary_key else ''
+            col_parts.append(f"{c.name}: {c.type}{mark}")
+        lines.append(f"TABLE {t.name} — {n if n is not None else '?'} ligne(s) — "
+                     + ('; '.join(col_parts) if col_parts else '(aucune colonne)'))
+    return {'ok': True, 'nb_tables': len(lines), 'structure': lines}
+
+
+def _tool_query_table(p):
+    """Lecture SEULE de lignes brutes de n'importe quelle table de l'application.
+    Colonnes binaires et sensibles (password/secret) exclues. Max 50 lignes."""
+    tname = str(p.get('table') or '').strip()
+    table = next((t for t in db.metadata.sorted_tables if t.name == tname), None)
+    if table is None:
+        return {'ok': False,
+                'error': f"Table inconnue : {tname}. Utilise get_db_structure pour lister les tables."}
+    try:
+        limit = int(p.get('limit', 20) or 20)
+    except (TypeError, ValueError):
+        limit = 20
+    limit = max(1, min(limit, 50))
+    keep = [c for c in table.columns
+            if 'password' not in c.name and 'secret' not in c.name
+            and not isinstance(c.type, db.LargeBinary)
+            and 'BLOB' not in str(c.type).upper() and 'BINARY' not in str(c.type).upper()]
+    if not keep:
+        return {'ok': False, 'error': f"Table {tname} : aucune colonne lisible (tout est binaire ou sensible)."}
+    try:
+        stmt = db.select(*keep).select_from(table).limit(limit)
+        rows = db.session.execute(stmt).mappings().all()
+    except Exception as e:
+        db.session.rollback()
+        return {'ok': False, 'error': f"Lecture impossible : {type(e).__name__}."}
+
+    def _jsonable(v):
+        if isinstance(v, (datetime, date)):
+            return v.isoformat()
+        if isinstance(v, (int, float, str, bool)) or v is None:
+            return v
+        return str(v)
+
+    return {'ok': True, 'table': tname, 'count': len(rows),
+            'columns': [c.name for c in keep],
+            'rows': [{c.name: _jsonable(row[c.name]) for c in keep} for row in rows]}
+
+
 # ── Outils d'ACTION (permission verifiee 2 fois : catalogue + execution) ──
 
 def _tool_create_borrow(p):
@@ -4588,6 +4657,12 @@ def _agent_tool_catalog():
         {'name': 'get_stats', 'label': 'Statistiques dépôt', 'perm': ('view_logs', 'manage_equipment', 'manage_schedule'),
          'description': "Chiffres clés du dépôt : articles, unités, réparations, emprunts, événements à 30 jours, clients.",
          'params': "aucun", 'fn': _tool_get_stats},
+        {'name': 'get_db_structure', 'label': 'Structure de la base', 'perm': ('manage_database', 'view_logs'),
+         'description': "Structure TECHNIQUE de la base de données : liste de toutes les tables, colonnes avec types, et nombre de lignes (tailles). Pour une seule table, précise son nom.",
+         'params': "table (optionnel, nom exact d'une table pour la détailler)", 'fn': _tool_get_db_structure},
+        {'name': 'query_table', 'label': 'Lecture table brute', 'perm': ('manage_database', 'manage_users'),
+         'description': "Lit les lignes brutes de N'IMPORTE QUELLE table de l'application (lecture seule, max 50 lignes ; colonnes password/secret/binaires exclues). Sert à explorer la donnée technique au-delà des outils métier.",
+         'params': "table (nom exact), limit (optionnel 1-50, défaut 20)", 'fn': _tool_query_table},
         {'name': 'create_borrow', 'label': 'Crée un emprunt', 'perm': ('borrow_equipment',),
          'description': "Emprunte du matériel (vérifie la disponibilité sur la période). Nécessite equipment_id, quantity, return_date.",
          'params': "equipment_id (nombre), quantity (nombre), return_date (AAAA-MM-JJ), pickup_date (AAAA-MM-JJ, defaut aujourd'hui), event_id (optionnel), event_name (optionnel), notes (optionnel)", 'fn': _tool_create_borrow},
@@ -4720,7 +4795,7 @@ def _agent_run(message, history):
             msgs.append({'role': 'assistant', 'content': text[:2000]})
             msgs.append({'role': 'user',
                          'content': f"RÉSULTAT DE L'OUTIL {decision['tool']} :\n"
-                                    f"{json.dumps(res, ensure_ascii=False)[:4000]}\n\n"
+                                    f"{json.dumps(res, ensure_ascii=False)[:6000]}\n\n"
                                     "Poursuis : appelle un autre outil si nécessaire, "
                                     "sinon réponds à l'utilisateur avec reply."})
             continue
