@@ -1,0 +1,281 @@
+{% extends 'base.html' %}
+{% block title %}Assistant IA{% endblock %}
+{% block head %}
+<style>
+    .ag-wrap {
+        display: flex; flex-direction: column;
+        height: min(80vh, 880px); min-height: 460px;
+        max-width: 940px; margin: 0 auto; gap: .7rem;
+    }
+    .ag-header {
+        display: flex; align-items: center; gap: .85rem;
+        background: var(--white); border: 1px solid var(--gray-200);
+        border-radius: 16px; padding: .8rem 1rem;
+        box-shadow: 0 2px 10px rgba(11,29,58,.05);
+    }
+    .ag-avatar {
+        width: 44px; height: 44px; border-radius: 14px; flex: none;
+        background: linear-gradient(135deg, var(--blue-deep), var(--blue-light));
+        display: flex; align-items: center; justify-content: center;
+        font-size: 1.35rem; color: #fff;
+    }
+    .ag-header h1 { font-size: 1.05rem; margin: 0; color: var(--blue-deep); font-weight: 800; }
+    .ag-sub { font-size: .78rem; color: var(--gray-500); margin-top: .15rem; display: flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+    .ag-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--gray-400); display: inline-block; }
+    .ag-dot.on { background: #16a34a; box-shadow: 0 0 0 3px rgba(22,163,74,.15); }
+    .ag-badge {
+        font-size: .68rem; font-weight: 800; text-transform: uppercase; letter-spacing: .04em;
+        background: var(--blue-pale); color: var(--blue); padding: .15rem .5rem; border-radius: 100px;
+    }
+    .ag-msgs {
+        flex: 1; min-height: 0; overflow-y: auto; background: var(--gray-50);
+        border: 1px solid var(--gray-200); border-radius: 16px;
+        padding: 1rem; display: flex; flex-direction: column; gap: .65rem;
+        scroll-behavior: smooth;
+    }
+    .ag-msg { max-width: 78%; padding: .6rem .85rem; border-radius: 14px; font-size: .9rem; line-height: 1.5; position: relative; }
+    .ag-msg.bot { align-self: flex-start; background: var(--white); border: 1px solid var(--gray-200); border-bottom-left-radius: 4px; color: var(--gray-800); box-shadow: 0 1px 4px rgba(11,29,58,.04); }
+    .ag-msg.user { align-self: flex-end; background: var(--blue-deep); color: #fff; border-bottom-right-radius: 4px; }
+    .ag-msg.err { align-self: center; background: var(--red-pale); border: 1px solid var(--red-light); color: var(--red-dark); max-width: 92%; font-size: .84rem; }
+    .ag-msg.sys { align-self: center; background: transparent; color: var(--gray-500); font-size: .76rem; padding: .1rem .4rem; }
+    .ag-msg.bot ul, .ag-msg.bot ol { margin: .3rem 0 .1rem; padding-left: 1.15rem; }
+    .ag-msg.bot li { margin: .12rem 0; }
+    .ag-msg.bot code { background: var(--gray-100); padding: .08rem .3rem; border-radius: 5px; font-size: .82em; }
+    .ag-msg.bot strong { color: var(--blue-deep); }
+    .ag-msg.user strong, .ag-msg.user code { color: inherit; background: rgba(255,255,255,.16); }
+    .ag-steps { display: flex; flex-wrap: wrap; gap: .3rem; }
+    .ag-step {
+        align-self: flex-start; display: inline-flex; align-items: center; gap: .3rem;
+        font-size: .72rem; font-weight: 600; color: var(--gray-600);
+        background: var(--white); border: 1px dashed var(--gray-300);
+        padding: .2rem .55rem; border-radius: 100px;
+    }
+    .ag-step.ko { color: var(--red-dark); border-color: var(--red-light); background: var(--red-pale); }
+    .ag-step .ui-icon { font-size: .85rem; }
+    .ag-typing { display: inline-flex; gap: .3rem; align-items: center; padding: .55rem .8rem; }
+    .ag-typing span { width: 7px; height: 7px; border-radius: 50%; background: var(--gray-400); animation: agBlink 1.2s infinite; }
+    .ag-typing span:nth-child(2) { animation-delay: .2s; }
+    .ag-typing span:nth-child(3) { animation-delay: .4s; }
+    @keyframes agBlink { 0%, 60%, 100% { opacity: .25; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-3px); } }
+    .ag-chips { display: flex; flex-wrap: wrap; gap: .4rem; }
+    .ag-chip {
+        border: 1px solid var(--gray-300); background: var(--white); color: var(--gray-700);
+        font-size: .78rem; font-weight: 600; padding: .38rem .7rem; border-radius: 100px;
+        cursor: pointer; transition: all .15s ease; font-family: inherit;
+    }
+    .ag-chip:hover { border-color: var(--blue-light); color: var(--blue); background: var(--blue-pale); }
+    .ag-composer {
+        display: flex; gap: .5rem; align-items: flex-end;
+        background: var(--white); border: 1px solid var(--gray-300);
+        border-radius: 16px; padding: .5rem .55rem .5rem .9rem;
+        box-shadow: 0 3px 14px rgba(11,29,58,.07);
+    }
+    .ag-composer:focus-within { border-color: var(--blue-light); box-shadow: 0 0 0 3px rgba(58,123,213,.14); }
+    .ag-composer textarea {
+        flex: 1; border: none; outline: none; resize: none; font-family: inherit;
+        font-size: .92rem; line-height: 1.45; max-height: 130px; background: transparent; color: var(--gray-800);
+    }
+    .ag-send {
+        width: 40px; height: 40px; border: none; border-radius: 12px; flex: none; cursor: pointer;
+        background: var(--blue-deep); color: #fff; font-size: 1.1rem; font-weight: 800;
+        display: flex; align-items: center; justify-content: center; transition: background .15s;
+    }
+    .ag-send:hover { background: var(--blue); }
+    .ag-send:disabled { background: var(--gray-300); cursor: not-allowed; }
+    .ag-hint { font-size: .7rem; color: var(--gray-400); text-align: center; }
+    @media (max-width: 640px) {
+        .ag-wrap { height: min(76vh, 720px); min-height: 400px; }
+        .ag-msg { max-width: 88%; font-size: .87rem; }
+        .ag-chip { font-size: .73rem; }
+    }
+</style>
+{% endblock %}
+{% block content %}
+<div class="ag-wrap">
+    <header class="ag-header">
+        <div class="ag-avatar">🤖</div>
+        <div style="min-width:0">
+            <h1>Assistant IA</h1>
+            <div class="ag-sub">
+                {% if ai_ready %}
+                <span class="ag-dot on"></span>
+                <span>Connecté — {{ 'OpenAI' if provider == 'openai' else 'Groq' }}</span>
+                <span class="ag-badge">{{ tools|length }} outils</span>
+                <span>· questions sur le site + actions réelles</span>
+                {% else %}
+                <span class="ag-dot"></span>
+                <span>IA non configurée — ajoute GROQ_API_KEY (gratuite) dans les variables d'environnement</span>
+                {% endif %}
+                <span>· <strong style="color:var(--blue-deep)">{{ current_user.full_name }}</strong> ({{ current_user.role_name }})</span>
+            </div>
+        </div>
+    </header>
+
+    <div class="ag-msgs" id="agMsgs" aria-live="polite"></div>
+
+    <div class="ag-chips" id="agChips">
+        <button type="button" class="ag-chip" data-q="Qu'est-ce qui est disponible cette semaine ?">📦 Disponible cette semaine</button>
+        <button type="button" class="ag-chip" data-q="Liste les prochains événements du planning">📅 Prochains événements</button>
+        <button type="button" class="ag-chip" data-q="Combien de matériel est en réparation ?">🔧 En réparation</button>
+        <button type="button" class="ag-chip" data-q="Quels sont les emprunts en cours et en retard ?">📤 Emprunts en cours</button>
+    </div>
+
+    <form class="ag-composer" id="agForm" autocomplete="off">
+        <textarea id="agInput" rows="1" placeholder="Pose une question ou demande une action… (Entrée pour envoyer)"></textarea>
+        <button type="submit" class="ag-send" id="agSend" aria-label="Envoyer">↑</button>
+    </form>
+    <div class="ag-hint">L'assistant utilise les données réelles du dépôt — vérifie toujours les dates et quantités avant de valider une action.</div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+(function () {
+    var msgsEl = document.getElementById('agMsgs');
+    var form = document.getElementById('agForm');
+    var input = document.getElementById('agInput');
+    var sendBtn = document.getElementById('agSend');
+    var chips = document.getElementById('agChips');
+    var STORE_KEY = 'ii-agent-chat-v1';
+    var AG_FIRST = {{ first_name | tojson }};  // prenom du compte connecte
+    var busy = false;
+    var history = [];
+    try { history = JSON.parse(localStorage.getItem(STORE_KEY) || '[]'); } catch (e) { history = []; }
+    if (!Array.isArray(history)) history = [];
+
+    function esc(s) {
+        return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+    function inlineMd(s) {
+        return s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
+                .replace(/`([^`]+)`/g, '<code>$1</code>');
+    }
+    function md(s) {
+        var lines = esc(s).split('\n'), out = [], inList = false;
+        for (var i = 0; i < lines.length; i++) {
+            var l = lines[i];
+            var m = l.match(/^\s*[-*]\s+(.*)$/) || l.match(/^\s*\d+\.\s+(.*)$/);
+            if (m) {
+                if (!inList) { out.push('<ul>'); inList = true; }
+                out.push('<li>' + inlineMd(m[1]) + '</li>');
+            } else {
+                if (inList) { out.push('</ul>'); inList = false; }
+                if (l.trim() === '') out.push('<br>');
+                else out.push('<div>' + inlineMd(l) + '</div>');
+            }
+        }
+        if (inList) out.push('</ul>');
+        return out.join('');
+    }
+    function scrollDown() { msgsEl.scrollTop = msgsEl.scrollHeight; }
+    function addMsg(role, text) {
+        var d = document.createElement('div');
+        d.className = 'ag-msg ' + role;
+        d.innerHTML = md(text);
+        msgsEl.appendChild(d);
+        scrollDown();
+        return d;
+    }
+    function addSteps(steps) {
+        if (!steps || !steps.length) return;
+        var wrap = document.createElement('div');
+        wrap.className = 'ag-steps';
+        steps.forEach(function (s) {
+            var el = document.createElement('span');
+            el.className = 'ag-step' + (s.ok === false ? ' ko' : '');
+            el.innerHTML = '<span class="ui-icon" aria-hidden="true">' + (s.ok === false ? 'error' : 'build') + '</span>' +
+                esc(s.label || s.tool) + (s.ok === false ? ' — échec' : '');
+            wrap.appendChild(el);
+        });
+        msgsEl.appendChild(wrap);
+        scrollDown();
+    }
+    function save() {
+        try { localStorage.setItem(STORE_KEY, JSON.stringify(history.slice(-40))); } catch (e) {}
+    }
+    function renderAll() {
+        msgsEl.innerHTML = '';
+        welcome();
+        history.forEach(function (m) {
+            if (m && (m.role === 'user' || m.role === 'assistant') && m.content) addMsg(m.role === 'user' ? 'user' : 'bot', m.content);
+        });
+        scrollDown();
+    }
+    function welcome() {
+        var d = document.createElement('div');
+        d.className = 'ag-msg bot';
+        d.innerHTML = 'Bonjour ' + esc(AG_FIRST) + ' ! 👋 Je suis l\'assistant du dépôt.<br>' +
+            'Pose-moi une question sur le stock, le planning, les emprunts — ou demande-moi une action ' +
+            '(« emprunte 2 enceintes pour demain », « crée un événement… »).';
+        msgsEl.appendChild(d);
+    }
+
+    var typing = null;
+    function showTyping() {
+        typing = document.createElement('div');
+        typing.className = 'ag-msg bot ag-typing';
+        typing.innerHTML = '<span></span><span></span><span></span>';
+        msgsEl.appendChild(typing);
+        scrollDown();
+    }
+    function hideTyping() { if (typing && typing.parentNode) typing.parentNode.removeChild(typing); typing = null; }
+
+    async function send(text) {
+        text = (text || '').trim();
+        if (!text || busy) return;
+        busy = true;
+        sendBtn.disabled = true;
+        input.value = '';
+        autoGrow();
+        chips.style.display = 'none';
+        history.push({ role: 'user', content: text });
+        addMsg('user', text);
+        save();
+        showTyping();
+        try {
+            var r = await fetch('/api/ai/agent', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message: text, history: history.slice(-12, -1) })
+            });
+            var d = await r.json();
+            hideTyping();
+            if (!r.ok || d.error) {
+                addMsg('err', d.error || 'Erreur inattendue. Réessaie.');
+            } else {
+                addSteps(d.steps);
+                var reply = (d.reply || '').trim() || '…';
+                history.push({ role: 'assistant', content: reply });
+                addMsg('bot', reply);
+                save();
+            }
+        } catch (e) {
+            hideTyping();
+            addMsg('err', 'Impossible de joindre le serveur. Vérifie ta connexion.');
+        } finally {
+            busy = false;
+            sendBtn.disabled = false;
+            input.focus();
+            scrollDown();
+        }
+    }
+
+    function autoGrow() {
+        input.style.height = 'auto';
+        input.style.height = Math.min(input.scrollHeight, 130) + 'px';
+    }
+
+    form.addEventListener('submit', function (e) { e.preventDefault(); send(input.value); });
+    input.addEventListener('input', autoGrow);
+    input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(input.value); }
+    });
+    chips.addEventListener('click', function (e) {
+        var b = e.target.closest('.ag-chip');
+        if (b) send(b.dataset.q);
+    });
+
+    renderAll();
+    input.focus();
+})();
+</script>
+{% endblock %}

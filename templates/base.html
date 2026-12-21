@@ -146,6 +146,9 @@
             {% endif %}
             {% endif %}
             <div style="margin-top:auto;padding:0.5rem 0 0">
+                <a href="{{ url_for('assistant_page') }}" class="nav-item nav-subitem {% if request.endpoint == 'assistant_page' %}active{% endif %}" title="Pose une question ou demande une action à l'assistant IA">
+                    <span class="nav-icon"><span class="ui-icon" aria-hidden="true">smart_toy</span></span><span>Assistant IA</span>
+                </a>
                 <a href="{{ url_for('notifications') }}" class="nav-item nav-subitem" style="position:relative">
                     <span class="nav-icon"><span class="ui-icon" aria-hidden="true">notifications</span></span><span>Notifications</span>
                     {% if current_user.unread_notifications > 0 %}
