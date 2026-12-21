@@ -106,6 +106,7 @@
                 <span class="ag-dot"></span>
                 <span>IA non configurée — ajoute GROQ_API_KEY (gratuite) dans les variables d'environnement</span>
                 {% endif %}
+                <span>· <strong style="color:var(--blue-deep)">{{ current_user.full_name }}</strong> ({{ current_user.role_name }})</span>
             </div>
         </div>
     </header>
@@ -135,6 +136,7 @@
     var sendBtn = document.getElementById('agSend');
     var chips = document.getElementById('agChips');
     var STORE_KEY = 'ii-agent-chat-v1';
+    var AG_FIRST = {{ first_name | tojson }};  // prenom du compte connecte
     var busy = false;
     var history = [];
     try { history = JSON.parse(localStorage.getItem(STORE_KEY) || '[]'); } catch (e) { history = []; }
@@ -201,8 +203,7 @@
     function welcome() {
         var d = document.createElement('div');
         d.className = 'ag-msg bot';
-        var first = esc((document.querySelector('.user-name') || {}).textContent || '').split(' ')[0];
-        d.innerHTML = 'Bonjour' + (first ? ' ' + first : '') + ' ! 👋 Je suis l\'assistant du dépôt.<br>' +
+        d.innerHTML = 'Bonjour ' + esc(AG_FIRST) + ' ! 👋 Je suis l\'assistant du dépôt.<br>' +
             'Pose-moi une question sur le stock, le planning, les emprunts — ou demande-moi une action ' +
             '(« emprunte 2 enceintes pour demain », « crée un événement… »).';
         msgsEl.appendChild(d);

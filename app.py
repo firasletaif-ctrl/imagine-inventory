@@ -4608,14 +4608,18 @@ def _agent_tool_catalog():
 
 
 def _agent_system_prompt(tools):
-    """Prompt system de l'agent : contexte + protocole JSON + catalogue d'outils."""
+    """Prompt system de l'agent : contexte (utilisateur PERSONNALISE) +
+    protocole JSON + catalogue d'outils filtres."""
     today = today_tn()
     jours = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche']
+    full_name = (current_user.full_name or '').strip() or 'Utilisateur'
+    first_name = full_name.split()[0]
     tools_block = '\n'.join(f"- {t['name']} : {t['description']} | paramètres : {t['params']}"
-                            for t in tools) or "(aucun outil disponible — réponds en texte)"
+                            for t in tools) \
+        or "(aucun outil disponible pour ce compte — réponds uniquement en texte)"
     return f"""Tu es l'assistant IA intégré d'Imagine Inventory, le logiciel de gestion du dépôt de matériel d'Imagine Events Tunisia (Tunisie).
 Date du jour : {jours[today.weekday()]} {today.strftime('%d/%m/%Y')} (heure de Tunisie).
-Utilisateur : {current_user.full_name}, rôle « {current_user.role_name} ».
+Utilisateur connecté : {full_name} (prénom : {first_name}), rôle « {current_user.role_name} ».
 
 Tu disposes d'OUTILS qui lisent et modifient la VRAIE base de données du site.
 
@@ -4634,7 +4638,8 @@ RÈGLES :
 5. Après un résultat d'outil, fais TOUJOURS une réponse finale (reply) qui résume ce qui a été trouvé ou fait — jamais de JSON brut à l'écran.
 6. Réponds en français, ton professionnel et concis, listes à puces si utile, dates en JJ/MM/AAAA.
 7. Hors périmètre des outils (aide sur l'usage du site, questions sans rapport avec le dépôt), réponds directement avec reply.
-8. Tu ne modifies la base QUE via les outils listés ci-dessus."""
+8. Tu ne modifies la base QUE via les outils listés ci-dessus.
+9. PERSONNALISATION : appelle l'utilisateur par son prénom « {first_name} » — salue-le avec à l'accueil et emploie-le naturellement quand c'est pertinent (jamais de façon forcée). Traite chaque utilisateur selon SON rôle (les permissions varient d'un compte à l'autre)."""
 
 
 def _agent_parse(text):
@@ -4730,12 +4735,14 @@ def _agent_run(message, history):
 @app.route('/assistant')
 @login_required
 def assistant_page():
-    """Page de l'assistant IA (chat + actions)."""
+    """Page de l'assistant IA (chat + actions) — comptes VALIDES uniquement
+    (un compte en attente reste bloque tant qu'un admin ne l'a pas accepte)."""
     if is_pending_user():
         flash('Votre compte est en attente de validation.', 'error')
         return redirect(url_for('dashboard'))
     return render_template('assistant.html', tools=_agent_tool_catalog(),
-                           ai_ready=ai_configured(), provider=ai_provider())
+                           ai_ready=ai_configured(), provider=ai_provider(),
+                           first_name=(current_user.full_name or 'toi').split()[0])
 
 
 @app.route('/api/ai/agent', methods=['POST'])

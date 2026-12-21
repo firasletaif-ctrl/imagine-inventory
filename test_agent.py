@@ -151,4 +151,42 @@ for i in range(12):
     last = client.post('/api/ai/agent', json={'message': f'msg {i}'})
 check(last.status_code == 429, f'12e message en 429 (obtenu {last.status_code})')
 
+# ── 9. Compte EN ATTENTE : rien du tout (ni page, ni API) ──
+with A.app.app_context():
+    if not A.User.query.filter_by(email='pending@imagine-events.com').first():
+        role_att = A.CustomRole.query.filter_by(name='En attente').first()
+        u = A.User(email='pending@imagine-events.com', full_name='Pierre Enattente',
+                   role_id=role_att.id)
+        u.set_password('pass1234')
+        A.db.session.add(u)
+        A.db.session.commit()
+A._agent_rate.clear()
+client.get('/logout')
+client.post('/login', data={'email': 'pending@imagine-events.com', 'password': 'pass1234'})
+r = client.get('/assistant', follow_redirects=False)
+check(r.status_code == 302 and '/dashboard' in r.headers.get('Location', ''),
+      'pending: /assistant redirigé (bloqué)')
+r = client.post('/api/ai/agent', json={'message': 'salut'})
+check(r.status_code == 403, 'pending: API 403 (bloqué)')
+
+# ── 10. Personnalisation : le nom du compte est dans le prompt ET la page ──
+A._agent_rate.clear()
+client.get('/logout')
+client.post('/login', data={'email': 'staff@imagine-events.com', 'password': 'staff123'})
+captured_sys = []
+def fake_name(messages, temperature=0.2):
+    captured_sys.append(messages[0]['content'])
+    return json.dumps({'reply': 'ok'})
+A._ai_chat_messages = fake_name
+r = client.post('/api/ai/agent', json={'message': 'bonjour'})
+check(r.status_code == 200, 'staff: échange accepté')
+sysp = captured_sys[0] if captured_sys else ''
+check('Equipe Logistique' in sysp, 'prompt IA: nom complet du compte')
+check('prénom : Equipe' in sysp, 'prompt IA: prénom à utiliser')
+check('PERSONNALISATION' in sysp and '« Equipe »' in sysp,
+      'prompt IA: instruction d’appeler par prénom')
+html = client.get('/assistant').data.decode('utf-8')
+check('AG_FIRST = "Equipe"' in html, 'page: prénom injecté pour le message d’accueil')
+check('Equipe Logistique' in html and 'Staff' in html, 'page: nom + rôle affichés dans l’en-tête')
+
 print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')
