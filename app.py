@@ -5088,7 +5088,7 @@ def _agent_tool_catalog():
          'description': "Liste des emprunts : en cours, en retard, retournés ou tous.",
          'params': "status (optionnel : 'active' defaut, 'late', 'returned', 'all')", 'fn': _tool_list_borrows},
         {'name': 'get_schedule', 'label': 'Consulte planning', 'perm': None,
-         'description': "Événements du planning sur une période (id, titre, dates, horaires, lieu, client, statut). OBLIGATOIRE pour toute question sur des événements. period: 'past' = les 90 derniers jours (ce qui S'EST PASSE), 'upcoming' = avenir (defaut), 'all' = passe+avenir.",
+         'description': "Événements du planning sur une période (id, titre, dates, horaires, lieu, client, statut). OBLIGATOIRE pour toute question sur des événements. Pour « demain », cherche la date exacte demain; period: 'past' = les 90 derniers jours, 'upcoming' = avenir, 'all' = passé+avenir.",
          'params': "period ('upcoming' defaut | 'past' | 'all') OU date_from (AAAA-MM-JJ) + date_to (AAAA-MM-JJ)", 'fn': _tool_get_schedule},
         {'name': 'get_activity_logs', 'label': 'Historique des actions', 'perm': ('view_logs',),
          'description': "Journal de tout ce qui S'EST PASSE sur le site : emprunts, retours, créations, suppressions, connexions… (date, qui, quoi). Pour répondre aux questions sur l'historique / le passé.",
@@ -5279,7 +5279,6 @@ def _agent_reply_is_unverified(reply, steps, question):
         return False
     # Outil pertinent requis : une lecture sans rapport (ex. stats) ne prouve pas
     # qu'une liste de matériel ou d'événements vient réellement de la base.
-    toolset = {step.get('tool') for step in steps}
     groups = []
     if any(k in q for k in ('matériel', 'materiel', 'stock', 'inventaire', 'disponible', 'dispo', 'article')):
         groups.append({'search_equipment', 'get_equipment', 'check_availability'})
@@ -5301,8 +5300,23 @@ def _agent_reply_is_unverified(reply, steps, question):
         groups.append({'get_event_tasks'})
     if any(k in q for k in ('équipe', 'equipe', 'membre', 'assigné', 'assigne')):
         groups.append({'search_staff'})
-    if groups and all(toolset & group for group in groups):
-        return False
+    if groups:
+        if any(term in reply.lower() for term in ('permission', 'pas autorisé', 'pas autorisee',
+                                                   'information manquante', 'précise ', 'precise ',
+                                                   'quelle information', 'introuvable')):
+            return False  # refus ou demande de précision : pas une affirmation de données
+        relevant_reads = [any(step.get('tool') in group and step.get('ok') for step in steps)
+                          for group in groups]
+        if not all(relevant_reads):
+            return True  # sans lecture correspondante, même « aucun résultat » est une invention
+        if all(any(step.get('tool') in group and step.get('ok')
+                   and int(step.get('evidence_count') or 0) > 0 for step in steps)
+               for group in groups):
+            return False
+        # Une recherche pertinente sans lignes autorise une réponse explicitement vide,
+        # mais pas une liste ou des faits concrets inventés.
+        if any(term in reply.lower() for term in ('aucun', 'aucune', 'pas de ', 'rien de', 'introuvable')):
+            return False
     import re
     low = reply.lower()
     # Detect high-risk fabricated lists or collection claims after no relevant read.
@@ -5362,6 +5376,18 @@ def _agent_reply_claims_action_success(reply, steps):
 
 
 
+def _agent_denies_observed_events(reply, steps):
+    """Bloque une réponse « aucun événement » si le résultat outil en contenait."""
+    if not reply:
+        return False
+    text = reply.lower()
+    denial = any(term in text for term in ('aucun événement', 'aucun evenement',
+                                            'pas d’événement', "pas d'événement",
+                                            'pas d evenement', 'rien de prévu', 'rien de prevu'))
+    return denial and any(s.get('tool') in ('get_schedule', 'get_event') and s.get('ok')
+                          and int(s.get('evidence_count') or 0) > 0 for s in steps)
+
+
 def _agent_compact_result(result, max_chars=2000):
     """Réduit un résultat sans jamais couper un JSON en plein milieu."""
     data = dict(result) if isinstance(result, dict) else {'result': str(result)}
@@ -5383,6 +5409,21 @@ def _agent_compact_result(result, max_chars=2000):
     return encoded
 
 
+def _agent_schedule_params(message, params):
+    """Résout les dates relatives côté serveur pour éviter les déductions erronées du modèle."""
+    text = (message or '').lower()
+    target = None
+    if any(x in text for x in ('après-demain', 'apres-demain', 'après demain', 'apres demain')):
+        target = today_tn() + timedelta(days=2)
+    elif 'demain' in text:
+        target = today_tn() + timedelta(days=1)
+    elif any(x in text for x in ("aujourd'hui", "aujourd’hui", 'aujourdhui')):
+        target = today_tn()
+    if target:
+        return {'date_from': target.isoformat(), 'date_to': target.isoformat()}
+    return params if isinstance(params, dict) else {}
+
+
 def _agent_run(message, history):
     """Boucle de l'agent : appels IA successifs jusqu'à une réponse finale
     (max AGENT_MAX_TURNS appels d'outils). Lève RuntimeError('not_configured')."""
@@ -5401,7 +5442,7 @@ def _agent_run(message, history):
             msgs.append({'role': role, 'content': content})
     msgs.append({'role': 'user', 'content': message})
     steps = []
-    warned = False
+    warned = set()
     import time
     deadline = time.monotonic() + 60
     _agent_deadline.value = deadline
@@ -5424,9 +5465,20 @@ def _agent_run(message, history):
                         'steps': steps, 'pending_action': {'token': token, 'tool': decision['tool'],
                                                            'label': next(t['label'] for t in tools if t['name'] == decision['tool']),
                                                            'details': json.dumps(decision['params'], ensure_ascii=False)[:1000]}}
-            res, label = _agent_exec(decision['tool'], decision['params'])
+            tool_params = decision['params']
+            if decision['tool'] == 'get_schedule':
+                tool_params = _agent_schedule_params(message, tool_params)
+            res, label = _agent_exec(decision['tool'], tool_params)
+            evidence_count = 0
+            if isinstance(res, dict):
+                if isinstance(res.get('count'), int): evidence_count = res['count']
+                else:
+                    for key in ('items', 'tasks', 'users', 'categories'):
+                        if isinstance(res.get(key), list): evidence_count = len(res[key]); break
+                    if not evidence_count and any(isinstance(res.get(k), dict) for k in ('equipment', 'event', 'stats')):
+                        evidence_count = 1
             steps.append({'tool': decision['tool'], 'label': label,
-                          'ok': bool(res.get('ok', True)),
+                          'ok': bool(res.get('ok', True)), 'evidence_count': evidence_count,
                           'detail': str(res.get('error') or '')[:200]})
             msgs.append({'role': 'assistant', 'content': text[:2000]})
             msgs.append({'role': 'user',
@@ -5443,15 +5495,22 @@ def _agent_run(message, history):
         # 1) donnees factuelles SANS aucun outil -> inventees
         # 2) succes d'ACTION annonce SANS outil d'action reussi -> mensonge
         violation = None
-        if not warned:
-            if _agent_reply_is_unverified(reply, steps, message):
-                violation = 'data'
-            elif _agent_reply_claims_action_success(reply, steps):
-                violation = 'action'
+        if 'events' not in warned and _agent_denies_observed_events(reply, steps):
+            violation = 'events'
+        elif 'action' not in warned and _agent_reply_claims_action_success(reply, steps):
+            violation = 'action'
+        elif 'data' not in warned and _agent_reply_is_unverified(reply, steps, message):
+            violation = 'data'
         if violation:
-            warned = True
+            warned.add(violation)
             msgs.append({'role': 'assistant', 'content': text[:2000]})
-            if violation == 'data':
+            if violation == 'events':
+                correction = (
+                    "RÈGLE NON RESPECTÉE : tu as affirmé qu'aucun événement n'est prévu, "
+                    "mais le résultat get_schedule contient un ou plusieurs événements. "
+                    "Relis les lignes entre <donnees_outil> dans l'historique et réponds "
+                    "avec les événements réellement retournés; ne dis pas qu'il n'y en a aucun.")
+            elif violation == 'data':
                 correction = (
                     "RÈGLE NON RESPECTÉE : tu viens d'affirmer des données concrètes "
                     "(articles, dates, événements, quantités, liens) SANS AUCUN appel "

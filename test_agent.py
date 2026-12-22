@@ -333,7 +333,7 @@ def fake_events(messages, temperature=0.2):
                                      "- Séminaire annuel Groupe El Mansour — 20/01/2027"})
     if len(fake_ev) == 2:
         return json.dumps({'tool': 'get_schedule', 'params': {'period': 'past'}})
-    return json.dumps({'reply': "Aucun événement enregistré pour cette période."})
+    return json.dumps({'reply': "L'événement « Vrai Événement Passé » a eu lieu le 22/11/2026."})
 A._ai_chat_messages = fake_events
 r = client.post('/api/ai/agent', json={'message': 'quels événements ont eu lieu ces derniers mois ?'})
 d = r.get_json()
@@ -341,7 +341,7 @@ check(r.status_code == 200, 'anti-faux evt: 200')
 check(len(fake_ev) == 3, f'anti-faux evt: rejet + outil + réponse ({len(fake_ev)} appels)')
 check('RÈGLE NON RESPECTÉE' in fake_ev[1][-1]['content'], 'anti-faux evt: correction injectée')
 check(d.get('steps') and d['steps'][0]['tool'] == 'get_schedule', 'anti-faux evt: get_schedule exécuté')
-check('Aucun événement' in d.get('reply', ''), 'anti-faux evt: réponse finale basée outil')
+check('Vrai Événement Passé' in d.get('reply', ''), 'anti-faux evt: réponse finale basée outil')
 
 # ── 18. Anti-mensonge : « c'est fait » sans outil d'action réussi ──
 A._agent_rate.clear()
@@ -434,13 +434,40 @@ check('response_format' in http_attempts[0] and 'response_format' not in http_at
 check(http_attempts[0].get('reasoning_effort') == 'low',
       'GPT-OSS: effort de raisonnement bas pour réduire coût et délai')
 
-# Garde-fou: un outil hors sujet (stats) ne justifie pas une liste inventée.
+# Garde-fou: toute réponse factuelle, y compris « aucun événement », exige une lecture pertinente.
+check(A._agent_reply_is_unverified('Aucun événement prévu demain.', [], 'demain quels événements ?'),
+      'anti-hallucination: réponse vide sans recherche planning refusée')
+# Un outil hors sujet (stats) ne justifie pas une liste inventée.
 check(A._agent_reply_is_unverified('1. Enceinte A\n2. Enceinte B\n3. Enceinte C',
                                    [{'tool':'get_stats','ok':True}], 'liste le matériel technique'),
       'anti-hallucination: refus d’une liste après un outil hors sujet')
 check(not A._agent_reply_is_unverified('1. Enceinte A\n2. Enceinte B\n3. Enceinte C',
-                                       [{'tool':'search_equipment','ok':True}], 'liste le matériel technique'),
+                                       [{'tool':'search_equipment','ok':True,'evidence_count':3}], 'liste le matériel technique'),
       'anti-hallucination: recherche matériel est une preuve pertinente')
+
+# Le jour relatif est résolu côté serveur et une réponse « aucun événement » est rejetée si le tool a des lignes.
+from datetime import timedelta
+with A.app.app_context():
+    tomorrow = A.today_tn() + timedelta(days=1)
+    evt_tomorrow = A.Event(title='Evenement Demain AntiFaux', event_date=tomorrow,
+                           end_date=tomorrow, start_time='10:00', end_time='11:00', status='upcoming')
+    A.db.session.add(evt_tomorrow); A.db.session.commit()
+A._agent_rate.clear()
+fake_tomorrow = []
+def _mock_tomorrow(messages, temperature=0.2):
+    fake_tomorrow.append([dict(m) for m in messages])
+    if len(fake_tomorrow) == 1:
+        return json.dumps({'tool':'get_schedule','params':{'period':'past'}})  # volontairement mauvais choix du modèle
+    if len(fake_tomorrow) == 2:
+        return json.dumps({'reply':'Aucun événement prévu demain.'})
+    return json.dumps({'reply':'Demain, Evenement Demain AntiFaux est prévu à 10:00.'})
+A._ai_chat_messages = _mock_tomorrow
+r = client.post('/api/ai/agent', json={'message':'demain quels sont les évènements ?'})
+d = r.get_json()
+check(r.status_code == 200 and len(fake_tomorrow) == 3, 'demain: recherche forcée et faux « aucun événement » corrigé')
+check('Evenement Demain AntiFaux' in fake_tomorrow[1][-1]['content'], 'demain: résultat d’événement exact injecté')
+check(tomorrow.strftime('%d/%m/%Y') in fake_tomorrow[1][-1]['content'], 'demain: date relative résolue avec la date tunisienne')
+check('Evenement Demain AntiFaux' in d.get('reply',''), 'demain: réponse finale reflète l’événement réel')
 
 # ── 21. Nouveaux outils de gestion : permission, validation, confirmation et intégrité ──
 A._agent_rate.clear()
