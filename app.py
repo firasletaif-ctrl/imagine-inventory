@@ -4036,19 +4036,21 @@ def _ai_chat_messages(messages, temperature=0.2):
         model = os.environ.get('GROQ_MODEL', 'openai/gpt-oss-120b')
     if not api_key:
         raise RuntimeError('not_configured')
-    data = json.dumps({
-        "model": model, "temperature": temperature, "response_format": {"type": "json_object"}, "messages": messages
-    }).encode('utf-8')
-    req = urllib.request.Request(
-        url, data=data,
-        headers={
-            'Authorization': 'Bearer ' + api_key,
-            'Content-Type': 'application/json',
-            'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
-        },
-        method='POST'
-    )
+    payload = {"model": model, "temperature": temperature,
+               "response_format": {"type": "json_object"}, "messages": messages}
+    if url.startswith('https://api.groq.com/') and model in ('openai/gpt-oss-20b', 'openai/gpt-oss-120b'):
+        payload['reasoning_effort'] = 'low'  # moins de tokens/latence; format accepté par GPT-OSS
+    headers = {
+        'Authorization': 'Bearer ' + api_key,
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+    }
     import time
+    import urllib.error
+    def _request(body):
+        return urllib.request.Request(url, data=json.dumps(body).encode('utf-8'),
+                                      headers=headers, method='POST')
+    req = _request(payload)
     for attempt in range(2):
         try:
             remaining = getattr(_agent_deadline, 'value', None) if (has_request_context() and request.path == '/api/ai/agent') else None
@@ -4057,12 +4059,31 @@ def _ai_chat_messages(messages, temperature=0.2):
                 raise TimeoutError('agent total time budget exhausted')
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content'].strip()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode('utf-8', errors='replace')[:1200]
+            if e.code == 429 and attempt < 1:
+                time.sleep(1)
+                continue
+            # Sommige révisions de proxy/OpenAI compatibles rejettent JSON mode.
+            # Réessaie une fois sans response_format; le prompt exige toujours du JSON.
+            if e.code == 400 and 'response_format' in payload and ('response_format' in body.lower() or 'json_object' in body.lower()):
+                fallback = dict(payload)
+                fallback.pop('response_format', None)
+                fallback_req = _request(fallback)
+                try:
+                    with urllib.request.urlopen(fallback_req, timeout=timeout) as resp:
+                        return json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content'].strip()
+                except urllib.error.HTTPError as fallback_error:
+                    detail = fallback_error.read().decode('utf-8', errors='replace')[:600]
+                    raise RuntimeError(f'ai_http_{fallback_error.code}: {detail}') from fallback_error
+            raise RuntimeError(f'ai_http_{e.code}: {body}') from e
         except Exception as e:
             is_429 = '429' in str(e) or 'Too Many' in str(e)
             if is_429 and attempt < 1:
                 time.sleep(1)
                 continue
             raise
+
 
 
 def _extract_json_array(text):
@@ -4257,7 +4278,7 @@ serves. Chaque outil est filtre (et re-verifie) selon les permissions de
 l'utilisateur — exactement les memes regles que le site lui-meme."""
 
 AGENT_MAX_TURNS = 6        # max d'appels d'outils par message utilisateur
-AGENT_MAX_HISTORY = 12     # messages d'historique renvoyes au modele
+AGENT_MAX_HISTORY = 8      # 4 échanges texte max; réduit le coût sans couper les actions
 AGENT_RATE_MAX = 10        # messages utilisateur max par fenetre
 AGENT_RATE_WINDOW = 60     # fenetre de rate-limit en secondes
 _agent_rate = {}           # user_id -> [timestamps des messages recents]
@@ -4702,10 +4723,14 @@ def _tool_create_event(p):
         return {'ok': False, 'error': "La date de fin doit être après (ou égale à) la date de début."}
     st = str(p.get('start_time', '08:00') or '08:00').strip()[:5]
     et = str(p.get('end_time', '17:00') or '17:00').strip()[:5]
+    try: client_id = int(p.get('client_id') or 0)
+    except (TypeError, ValueError): return {'ok': False, 'error': 'client_id invalide.'}
+    if client_id and not db.session.get(Client, client_id):
+        return {'ok': False, 'error': 'Client introuvable.'}
     evt = Event(title=title, description=str(p.get('description', '') or '')[:2000],
                 event_date=ed, end_date=ed_end, start_time=st, end_time=et,
                 location=str(p.get('location', '') or '').strip()[:200],
-                created_by=current_user.id)
+                client_id=client_id or None, created_by=current_user.id)
     db.session.add(evt)
     db.session.flush()
     try:
@@ -4755,6 +4780,298 @@ def _tool_mark_repaired(p):
     return {'ok': True, 'message': f'{qty} unité(s) de {eq.name} réparée(s) et remise(s) en stock.'}
 
 
+
+
+def _tool_list_orders(p):
+    rows = MaterialOrder.query.order_by(MaterialOrder.created_at.desc()).limit(30).all()
+    return {'ok': True, 'count': len(rows), 'items': [{'id': o.id, 'title': o.title, 'status': o.status,
+            'priority': o.priority, 'description': (o.description or '')[:240],
+            'created_at': o.created_at.isoformat() if o.created_at else None} for o in rows]}
+
+
+def _tool_list_kits(p):
+    rows = EquipmentKit.query.order_by(EquipmentKit.name).limit(40).all()
+    return {'ok': True, 'count': len(rows), 'items': [{'id': k.id, 'name': k.name,
+            'description': (k.description or '')[:200], 'active': bool(k.active),
+            'items': [{'equipment_id': i.equipment_id, 'name': i.equipment.name if i.equipment else '',
+                       'quantity': i.quantity} for i in k.items[:30]]} for k in rows]}
+
+
+def _tool_get_event_tasks(p):
+    try: evid = int(p.get('event_id'))
+    except (TypeError, ValueError): raise ValueError('event_id obligatoire.')
+    evt = db.session.get(Event, evid)
+    if not evt: return {'ok': False, 'error': 'Événement introuvable.'}
+    return {'ok': True, 'event_id': evt.id, 'event_title': evt.title,
+            'tasks': [{'id': t.id, 'title': t.title, 'status': t.status, 'priority': t.priority,
+                       'due_date': t.due_date.isoformat() if t.due_date else None,
+                       'assigned_to': t.assigned_to,
+                       'assignee': t.assignee.full_name if t.assignee else None}
+                      for t in EventTask.query.filter_by(event_id=evid).order_by(EventTask.position).limit(100).all()]}
+
+
+def _tool_search_staff(p):
+    q = str(p.get('query') or '').strip()[:80]
+    qry = User.query.join(CustomRole, User.role_id == CustomRole.id).filter(CustomRole.name != 'En attente')
+    if q:
+        qry = qry.filter(db.or_(User.full_name.ilike(f'%{q}%'), User.email.ilike(f'%{q}%')))
+    rows = qry.order_by(User.full_name).limit(30).all()
+    return {'ok': True, 'count': len(rows), 'users': [{'id': u.id, 'name': u.full_name,
+            'role': u.role_name} for u in rows]}
+
+
+def _tool_list_categories(p):
+    rows = Category.query.order_by(Category.name).limit(100).all()
+    return {'ok': True, 'categories': [{'id': c.id, 'name': c.name, 'icon': c.icon or '📦',
+            'equipment_count': len(c.equipment)} for c in rows]}
+
+
+def _tool_create_category(p):
+    name = str(p.get('name') or '').strip()[:100]
+    if not name: return {'ok': False, 'error': 'Nom de catégorie obligatoire.'}
+    if Category.query.filter(db.func.lower(Category.name) == name.lower()).first():
+        return {'ok': False, 'error': 'Cette catégorie existe déjà.'}
+    icon = str(p.get('icon') or '📦').strip()[:10]
+    row = Category(name=name, icon=icon)
+    db.session.add(row); db.session.commit()
+    log_action('category_create', f'Catégorie « {name} » créée')
+    return {'ok': True, 'category_id': row.id, 'message': f'Catégorie « {name} » créée.'}
+
+
+def _tool_upsert_equipment(p):
+    """Ajoute/met à jour une fiche sans casser les quantités empruntées/en réparation."""
+    try:
+        eid = int(p.get('equipment_id') or 0)
+    except (TypeError, ValueError):
+        raise ValueError("equipment_id doit être un entier.")
+    eq = db.session.get(Equipment, eid) if eid else None
+    if eid and not eq:
+        return {'ok': False, 'error': 'Matériel introuvable.'}
+    created = not eq
+    name = str(p.get('name') or (eq.name if eq else '')).strip()[:200]
+    if not name:
+        return {'ok': False, 'error': 'Le nom du matériel est obligatoire.'}
+    try:
+        total = int(p.get('total_quantity', eq.total_quantity if eq else 1))
+    except (TypeError, ValueError):
+        raise ValueError("total_quantity doit être un entier.")
+    if total < 1:
+        return {'ok': False, 'error': 'La quantité totale doit être au moins 1.'}
+    if eq:
+        borrowed = max(0, (eq.total_quantity or 0) - (eq.available_quantity or 0) - (eq.in_repair or 0))
+        if total < borrowed + (eq.in_repair or 0):
+            return {'ok': False, 'error': f'Impossible de réduire sous {borrowed + (eq.in_repair or 0)} unités (emprunts et réparations en cours).'}
+    ref = str(p.get('reference') or (eq.reference if eq else '') or '').strip()[:100]
+    if created and not ref:
+        ref = f"IM-{uuid.uuid4().hex[:8].upper()}"
+    ref = ref or None
+    if ref:
+        duplicate = Equipment.query.filter(db.func.lower(Equipment.reference) == ref.lower())
+        if eq: duplicate = duplicate.filter(Equipment.id != eq.id)
+        if duplicate.first(): return {'ok': False, 'error': 'Cette référence existe déjà.'}
+    category_id = p.get('category_id', eq.category_id if eq else None)
+    try: category_id = int(category_id) if category_id not in (None, '', 0, '0') else None
+    except (TypeError, ValueError): return {'ok': False, 'error': 'category_id invalide.'}
+    if category_id and not db.session.get(Category, category_id):
+        return {'ok': False, 'error': 'Catégorie introuvable.'}
+    if created:
+        eq = Equipment(name=name, total_quantity=total, available_quantity=total, in_repair=0)
+        db.session.add(eq)
+    else:
+        eq.available_quantity = total - max(0, (eq.total_quantity or 0) - (eq.available_quantity or 0) - (eq.in_repair or 0)) - (eq.in_repair or 0)
+        eq.total_quantity = total
+    eq.name = name
+    eq.reference = ref
+    eq.category_id = category_id
+    for key, attr, limit in [('description','description',2000), ('specifications','specifications',2000), ('condition','condition',50), ('location','location',100)]:
+        if key in p: setattr(eq, attr, str(p.get(key) or '').strip()[:limit])
+    db.session.commit()
+    update_availability(eq.id)
+    log_action('add_equipment' if created else 'edit_equipment', f'{"Ajout" if created else "Modification"} de {name}', name)
+    return {'ok': True, 'equipment_id': eq.id, 'message': f'Matériel « {name} » {"ajouté" if created else "mis à jour"} ({total} unité(s)).'}
+
+
+def _tool_upsert_client(p):
+    try: cid = int(p.get('client_id') or 0)
+    except (TypeError, ValueError): raise ValueError('client_id doit être un entier.')
+    client = db.session.get(Client, cid) if cid else None
+    if cid and not client: return {'ok': False, 'error': 'Client introuvable.'}
+    name = str(p.get('name') or (client.name if client else '')).strip()[:200]
+    if not name: return {'ok': False, 'error': 'Le nom du client est obligatoire.'}
+    created = not client
+    if created:
+        client = Client(name=name); db.session.add(client)
+    client.name = name
+    for key, attr, limit in [('contact_person','contact_person',100), ('phone','phone',50), ('email','email',200), ('address','address',200), ('notes','notes',2000)]:
+        if key in p: setattr(client, attr, str(p.get(key) or '').strip()[:limit])
+    db.session.commit()
+    log_action('client_create' if created else 'client_update', f'Client « {name} » {"créé" if created else "modifié"}')
+    return {'ok': True, 'client_id': client.id, 'message': f'Client « {name} » {"créé" if created else "mis à jour"}.'}
+
+
+def _tool_update_event(p):
+    try: evid = int(p.get('event_id'))
+    except (TypeError, ValueError): raise ValueError('event_id obligatoire.')
+    evt = db.session.get(Event, evid)
+    if not evt: return {'ok': False, 'error': 'Événement introuvable.'}
+    if 'title' in p:
+        title = str(p.get('title') or '').strip()
+        if not title: return {'ok': False, 'error': 'Le titre ne peut pas être vide.'}
+        evt.title = title[:200]
+    for key, attr, limit in [('description','description',2000), ('location','location',200)]:
+        if key in p: setattr(evt, attr, str(p.get(key) or '').strip()[:limit])
+    if 'event_date' in p:
+        value = _agent_date(p.get('event_date'))
+        if not value: return {'ok': False, 'error': 'event_date invalide (AAAA-MM-JJ).'}
+        evt.event_date = value
+    if 'end_date' in p:
+        evt.end_date = _agent_date(p.get('end_date'), evt.event_date)
+        if evt.end_date < evt.event_date: return {'ok': False, 'error': 'La date de fin précède la date de début.'}
+    for key, attr in [('start_time','start_time'), ('end_time','end_time')]:
+        if key in p: setattr(evt, attr, str(p.get(key) or '')[:5])
+    if 'status' in p:
+        if p['status'] not in ('upcoming', 'ongoing', 'completed', 'cancelled'):
+            return {'ok': False, 'error': 'Statut événement invalide.'}
+        evt.status = p['status']
+    if 'client_id' in p:
+        try: cid = int(p.get('client_id') or 0)
+        except (TypeError, ValueError): return {'ok': False, 'error': 'client_id invalide.'}
+        if cid and not db.session.get(Client, cid): return {'ok': False, 'error': 'Client introuvable.'}
+        evt.client_id = cid or None
+    db.session.commit()
+    log_action('edit_event', f'Événement « {evt.title} » modifié')
+    return {'ok': True, 'message': f'Événement « {evt.title} » mis à jour.'}
+
+
+def _tool_assign_event_staff(p):
+    try: evid, uid = int(p.get('event_id')), int(p.get('user_id'))
+    except (TypeError, ValueError): raise ValueError('event_id et user_id sont obligatoires.')
+    evt, user = db.session.get(Event, evid), db.session.get(User, uid)
+    if not evt or not user: return {'ok': False, 'error': 'Événement ou utilisateur introuvable.'}
+    row = EventAssignment.query.filter_by(event_id=evid, user_id=uid).first()
+    if p.get('remove'):
+        if row: db.session.delete(row)
+        db.session.commit()
+        log_action('event_assignment', f'{user.full_name} retiré de « {evt.title} »')
+        return {'ok': True, 'message': f'{user.full_name} retiré de l’équipe de « {evt.title} ».'}
+    if row: return {'ok': False, 'error': f'{user.full_name} est déjà assigné à cet événement.'}
+    role = str(p.get('role') or 'Staff').strip()[:100]
+    db.session.add(EventAssignment(event_id=evid, user_id=uid, role=role))
+    db.session.commit()
+    notify_user(uid, f'Nouvel événement : {evt.title}', f'Vous êtes assigné à « {evt.title} » {evt.date_label()}.', '/schedule')
+    log_action('event_assignment', f'{user.full_name} assigné à « {evt.title} »')
+    return {'ok': True, 'message': f'{user.full_name} assigné à « {evt.title} » comme {role}.'}
+
+
+def _tool_upsert_event_task(p):
+    try: evid = int(p.get('event_id'))
+    except (TypeError, ValueError): raise ValueError('event_id obligatoire.')
+    evt = db.session.get(Event, evid)
+    if not evt: return {'ok': False, 'error': 'Événement introuvable.'}
+    try: tid = int(p.get('task_id') or 0)
+    except (TypeError, ValueError): raise ValueError('task_id invalide.')
+    task = db.session.get(EventTask, tid) if tid else None
+    if task and task.event_id != evid: return {'ok': False, 'error': 'Tâche introuvable pour cet événement.'}
+    title = str(p.get('title') or (task.title if task else '')).strip()[:250]
+    if not title: return {'ok': False, 'error': 'Le titre de la tâche est obligatoire.'}
+    created = not task
+    if created:
+        pos = db.session.query(db.func.max(EventTask.position)).filter_by(event_id=evid).scalar() or 0
+        task = EventTask(event_id=evid, title=title, position=pos+1, created_by=current_user.id); db.session.add(task)
+    task.title = title
+    if 'description' in p: task.description = str(p.get('description') or '')[:1000]
+    if 'priority' in p:
+        if p['priority'] not in ('low','normal','high','urgent'): return {'ok': False, 'error': 'Priorité invalide.'}
+        task.priority = p['priority']
+    if 'due_date' in p:
+        task.due_date = _agent_date(p.get('due_date')) if p.get('due_date') else None
+        if p.get('due_date') and task.due_date is None: return {'ok': False, 'error': 'due_date invalide (AAAA-MM-JJ).'}
+    if 'assigned_to' in p:
+        try: uid = int(p.get('assigned_to') or 0)
+        except (TypeError, ValueError): return {'ok': False, 'error': 'assigned_to invalide.'}
+        if uid and not db.session.get(User, uid): return {'ok': False, 'error': 'Utilisateur introuvable.'}
+        task.assigned_to = uid or None
+    db.session.commit()
+    log_action('event_task_update', f'Tâche « {title} » {"créée" if created else "modifiée"} pour « {evt.title} »')
+    return {'ok': True, 'task_id': task.id, 'message': f'Tâche « {title} » {"créée" if created else "mise à jour"}.'}
+
+
+
+def _tool_toggle_event_task(p):
+    try: evid, tid = int(p.get('event_id')), int(p.get('task_id'))
+    except (TypeError, ValueError): raise ValueError('event_id et task_id sont obligatoires.')
+    evt, task = db.session.get(Event, evid), db.session.get(EventTask, tid)
+    if not evt or not task or task.event_id != evid:
+        return {'ok': False, 'error': 'Tâche introuvable pour cet événement.'}
+    done = p.get('done')
+    if not isinstance(done, bool):
+        done = str(done).lower() in ('1', 'true', 'oui', 'done', 'terminée', 'terminee')
+    task.status = 'done' if done else 'pending'
+    task.completed_by = current_user.id if done else None
+    task.completed_at = tunisia_now() if done else None
+    db.session.commit()
+    log_action('event_task_toggle', f'Tâche « {task.title} » {"terminée" if done else "rouverte"} pour « {evt.title} »')
+    return {'ok': True, 'message': f'Tâche « {task.title} » {"terminée" if done else "rouverte"}.'}
+
+
+def _tool_upsert_order(p):
+    try: oid = int(p.get('order_id') or 0)
+    except (TypeError, ValueError): raise ValueError('order_id invalide.')
+    order = db.session.get(MaterialOrder, oid) if oid else None
+    if oid and not order: return {'ok': False, 'error': 'Commande introuvable.'}
+    title = str(p.get('title') or (order.title if order else '')).strip()[:200]
+    if not title: return {'ok': False, 'error': 'Le titre de la commande est obligatoire.'}
+    created = not order
+    if created: order = MaterialOrder(title=title, created_by=current_user.id); db.session.add(order)
+    order.title = title
+    if 'description' in p: order.description = str(p.get('description') or '')[:2000]
+    if 'priority' in p:
+        if p['priority'] not in ('basse','normale','haute'): return {'ok': False, 'error': 'Priorité invalide.'}
+        order.priority = p['priority']
+    if 'status' in p:
+        if p['status'] not in ('nouvelle','commandee','recue'): return {'ok': False, 'error': 'Statut invalide.'}
+        order.status = p['status']
+    db.session.commit()
+    log_action('create_order' if created else 'edit_order', f'Commande « {title} » {"créée" if created else "modifiée"}')
+    return {'ok': True, 'order_id': order.id, 'message': f'Commande « {title} » enregistrée ({order.status}).'}
+
+
+def _tool_upsert_kit(p):
+    try: kid = int(p.get('kit_id') or 0)
+    except (TypeError, ValueError): raise ValueError('kit_id invalide.')
+    kit = db.session.get(EquipmentKit, kid) if kid else None
+    if kid and not kit: return {'ok': False, 'error': 'Kit introuvable.'}
+    name = str(p.get('name') or (kit.name if kit else '')).strip()[:200]
+    if not name: return {'ok': False, 'error': 'Le nom du kit est obligatoire.'}
+    dup = EquipmentKit.query.filter(db.func.lower(EquipmentKit.name) == name.lower())
+    if kit: dup = dup.filter(EquipmentKit.id != kit.id)
+    if dup.first(): return {'ok': False, 'error': 'Un kit porte déjà ce nom.'}
+    created = not kit
+    if created: kit = EquipmentKit(name=name, created_by=current_user.id); db.session.add(kit)
+    kit.name = name
+    if 'description' in p: kit.description = str(p.get('description') or '')[:2000]
+    if 'active' in p:
+        active = p.get('active')
+        kit.active = active if isinstance(active, bool) else str(active).strip().lower() in ('1', 'true', 'yes', 'oui', 'actif')
+    db.session.commit()
+    log_action('kit_update', f'Kit « {name} » {"créé" if created else "modifié"}')
+    return {'ok': True, 'kit_id': kit.id, 'message': f'Kit « {name} » {"créé" if created else "mis à jour"}.'}
+
+
+def _tool_upsert_kit_item(p):
+    try: kid, eid, qty = int(p.get('kit_id')), int(p.get('equipment_id')), int(p.get('quantity', 1))
+    except (TypeError, ValueError): raise ValueError('kit_id, equipment_id et quantity doivent être des entiers.')
+    kit, eq = db.session.get(EquipmentKit, kid), db.session.get(Equipment, eid)
+    if not kit or not eq: return {'ok': False, 'error': 'Kit ou matériel introuvable.'}
+    if qty < 1 or qty > 999: return {'ok': False, 'error': 'La quantité doit être comprise entre 1 et 999.'}
+    row = KitItem.query.filter_by(kit_id=kid, equipment_id=eid).first()
+    if row: row.quantity = qty
+    else: db.session.add(KitItem(kit_id=kid, equipment_id=eid, quantity=qty))
+    db.session.commit()
+    log_action('kit_update', f'{qty}x {eq.name} enregistré dans le kit « {kit.name} »')
+    return {'ok': True, 'message': f'{qty} × {eq.name} enregistré dans le kit « {kit.name} ».'}
+
+
 def _agent_tool_catalog():
     """Outils proposés au modele, filtres selon les permissions de l'utilisateur."""
     tools = [
@@ -4789,7 +5106,7 @@ def _agent_tool_catalog():
          'description': "Structure TECHNIQUE de la base de données : liste de toutes les tables, colonnes avec types, et nombre de lignes (tailles). Pour une seule table, précise son nom.",
          'params': "table (optionnel, nom exact d'une table pour la détailler)", 'fn': _tool_get_db_structure},
         {'name': 'query_table', 'label': 'Lecture table brute', 'perm': ('manage_database', 'manage_users'),
-         'description': "Lit les lignes brutes de N'IMPORTE QUELLE table de l'application (lecture seule, max 50 lignes ; colonnes password/secret/binaires exclues). Sert à explorer la donnée technique au-delà des outils métier.",
+         'description': "Lecture seule limitée à une liste blanche de tables métier (matériel, catégories, emprunts, événements, clients, tâches, éléments de kits), max 50 lignes. Les tables utilisateurs, réglages, push, cockpit et preuves transport ne sont pas consultables.",
          'params': "table (nom exact), limit (optionnel 1-50, défaut 20)", 'fn': _tool_query_table},
         {'name': 'create_borrow', 'label': 'Crée un emprunt', 'perm': ('borrow_equipment',),
          'description': "Emprunte du matériel (vérifie la disponibilité sur la période). Nécessite equipment_id, quantity, return_date.",
@@ -4799,13 +5116,61 @@ def _agent_tool_catalog():
          'params': "borrow_id (nombre), repair_qty (optionnel, 0 par defaut)", 'fn': _tool_return_borrow},
         {'name': 'create_event', 'label': 'Crée un événement', 'perm': ('schedule_create', 'manage_schedule'),
          'description': "Crée un événement dans le planning (checklist par défaut générée automatiquement).",
-         'params': "title (texte), event_date (AAAA-MM-JJ), end_date (optionnel), start_time (HH:MM, defaut 08:00), end_time (HH:MM, defaut 17:00), location (optionnel), description (optionnel)", 'fn': _tool_create_event},
+         'params': "title (texte), event_date (AAAA-MM-JJ), end_date (optionnel), start_time (HH:MM, defaut 08:00), end_time (HH:MM, defaut 17:00), location (optionnel), description (optionnel), client_id (optionnel)", 'fn': _tool_create_event},
         {'name': 'report_repair', 'label': 'Signale en réparation', 'perm': ('repair_stock', 'manage_equipment'),
          'description': "Passe des unités d'un article en réparation (les retire de la disponibilité).",
          'params': "equipment_id (nombre), quantity (nombre >= 1)", 'fn': _tool_report_repair},
         {'name': 'mark_repaired', 'label': 'Remet en stock', 'perm': ('repair_stock', 'manage_equipment'),
          'description': "Remet en stock des unités qui étaient en réparation.",
          'params': "equipment_id (nombre), quantity (nombre >= 1)", 'fn': _tool_mark_repaired},
+        {'name': 'list_material_orders', 'label': 'Liste les commandes', 'perm': ('manage_orders', 'manage_equipment'),
+         'description': "Liste les demandes de commande avec statut et priorité.",
+         'params': "aucun", 'fn': _tool_list_orders},
+        {'name': 'list_kits', 'label': 'Liste les kits', 'perm': ('manage_kits', 'manage_equipment'),
+         'description': "Liste les kits et leur composition (matériel + quantité).",
+         'params': "aucun", 'fn': _tool_list_kits},
+        {'name': 'get_event_tasks', 'label': 'Liste la checklist', 'perm': ('manage_event_tasks', 'manage_schedule'),
+         'description': "Consulte les tâches d'un événement, leur état, priorité, échéance et responsable.",
+         'params': "event_id", 'fn': _tool_get_event_tasks},
+        {'name': 'search_staff', 'label': 'Recherche un membre', 'perm': ('schedule_assign', 'manage_schedule', 'manage_users'),
+         'description': "Recherche les membres actifs de l'équipe par nom ou email pour retrouver un identifiant avant affectation.",
+         'params': "query (optionnel, nom/email)", 'fn': _tool_search_staff},
+        {'name': 'list_categories', 'label': 'Liste les catégories', 'perm': None,
+         'description': "Liste les catégories du matériel et leur nombre d'articles.",
+         'params': "aucun", 'fn': _tool_list_categories},
+        {'name': 'create_category', 'label': 'Crée une catégorie', 'perm': ('manage_equipment',),
+         'description': "Crée une catégorie de matériel si son nom n'existe pas déjà.",
+         'params': "name, icon (optionnel)", 'fn': _tool_create_category},
+        {'name': 'create_equipment', 'label': 'Ajoute une fiche matériel', 'perm': ('add_equipment', 'manage_equipment'),
+         'description': "Ajoute du matériel au catalogue du dépôt. Ne téléverse pas de photo.",
+         'params': "name (obligatoire), total_quantity, category_id, reference, description, specifications, condition, location", 'fn': _tool_upsert_equipment},
+        {'name': 'update_equipment', 'label': 'Modifie une fiche matériel', 'perm': ('edit_equipment', 'manage_equipment'),
+         'description': "Modifie les champs textuels/quantités d'un article existant, sans photo ni suppression.",
+         'params': "equipment_id (obligatoire), name, total_quantity, category_id, reference, description, specifications, condition, location", 'fn': _tool_upsert_equipment},
+        {'name': 'save_client', 'label': 'Crée ou modifie un client', 'perm': ('manage_clients',),
+         'description': "Crée une fiche client ou modifie une fiche existante, sans supprimer de données.",
+         'params': "name (obligatoire à la création), client_id (pour modifier), contact_person, phone, email, address, notes", 'fn': _tool_upsert_client},
+        {'name': 'update_event', 'label': 'Modifie un événement', 'perm': ('schedule_edit', 'manage_schedule'),
+         'description': "Met à jour les informations d'un événement existant. Aucun champ omis n'est modifié.",
+         'params': "event_id (obligatoire), title, description, event_date, end_date, start_time, end_time, location, client_id, status", 'fn': _tool_update_event},
+        {'name': 'assign_event_staff', 'label': 'Gère l’équipe événement', 'perm': ('schedule_assign', 'manage_schedule'),
+         'description': "Assigne ou retire un membre de l'équipe d'un événement.",
+         'params': "event_id, user_id, role (optionnel), remove (true pour retirer)", 'fn': _tool_assign_event_staff},
+        {'name': 'save_event_task', 'label': 'Crée ou modifie une tâche', 'perm': ('manage_event_tasks', 'manage_schedule'),
+         'description': "Crée ou modifie une tâche de checklist, avec priorité, échéance et responsable.",
+         'params': "event_id, title, task_id (pour modifier), description, priority, due_date, assigned_to", 'fn': _tool_upsert_event_task},
+        {'name': 'toggle_event_task', 'label': 'Termine ou rouvre une tâche', 'perm': ('manage_event_tasks', 'manage_schedule'),
+         'description': "Marque une tâche de checklist terminée ou rouvre la tâche.",
+         'params': "event_id, task_id, done (booléen)", 'fn': _tool_toggle_event_task},
+        {'name': 'save_material_order', 'label': 'Crée ou modifie une commande', 'perm': ('manage_orders', 'manage_equipment'),
+         'description': "Crée une demande de commande de matériel ou met à jour son statut/priorité.",
+         'params': "title, order_id (pour modifier), description, priority (basse/normale/haute), status (nouvelle/commandee/recue)", 'fn': _tool_upsert_order},
+        {'name': 'save_kit', 'label': 'Crée ou modifie un kit', 'perm': ('manage_kits', 'manage_equipment'),
+         'description': "Crée ou modifie un kit réutilisable du dépôt, sans le supprimer.",
+         'params': "name, kit_id (pour modifier), description, active", 'fn': _tool_upsert_kit},
+        {'name': 'save_kit_item', 'label': 'Ajoute un article à un kit', 'perm': ('manage_kits', 'manage_equipment'),
+         'description': "Ajoute ou ajuste une quantité de matériel dans un kit existant.",
+         'params': "kit_id, equipment_id, quantity", 'fn': _tool_upsert_kit_item},
     ]
     return [t for t in tools if t['perm'] is None or has_perm(*t['perm'])]
 
@@ -4836,7 +5201,7 @@ OUTILS DISPONIBLES POUR TOI :
 RÈGLES :
 1. N'invente JAMAIS de données : pour le stock, les disponibilités, le planning, les emprunts, les clients ou les statistiques, utilise les outils. TOUTE liste d'articles, de quantités ou de liens /equipment/ DOIT venir d'un résultat d'outil de CE tour — jamais de mémoire, jamais de remplissage, jamais d'articles « plausibles ». Si un article n'apparaît pas dans le résultat d'outil, dis simplement qu'il est introuvable. Pour lister tout le dépôt, appelle search_equipment avec limit: 100.
 2. Un seul appel d'outil à la fois.
-3. Actions d'écriture (emprunter, retourner, créer un événement, réparations) : prépare l'appel d'outil uniquement si la demande est explicite et complète. Le serveur demandera une confirmation explicite avant toute modification. S'il manque une information essentielle, demande-la avec reply.
+3. Actions d'écriture (emprunts/retours, événements, clients, matériel, équipes, checklists, commandes, kits et réparations) : prépare l'appel d'outil uniquement si la demande est explicite et complète. Le serveur demandera une confirmation explicite avant toute modification. S'il manque une information essentielle, demande-la avec reply.
 4. Si un outil renvoie ok:false (permission refusée, stock insuffisant, id invalide…), explique-le clairement à l'utilisateur et propose la suite.
 5. Après un résultat d'outil, fais TOUJOURS une réponse finale (reply) qui résume ce qui a été trouvé ou fait — jamais de JSON brut à l'écran.
 6. Réponds en français, ton professionnel et concis, listes à puces si utile, dates en JJ/MM/AAAA.
@@ -4912,11 +5277,31 @@ def _agent_reply_is_unverified(reply, steps, question):
     q = (question or '').lower()
     if not any(k in q for k in _DATA_Q_KEYWORDS):
         return False
-    # A business-data tool was called. Technical/irrelevant reads are not evidence.
-    business_tools = {'search_equipment', 'get_equipment', 'check_availability',
-                      'list_borrows', 'get_schedule', 'get_event', 'search_clients',
-                      'get_stats', 'query_table'}
-    if any(step.get('tool') in business_tools for step in steps):
+    # Outil pertinent requis : une lecture sans rapport (ex. stats) ne prouve pas
+    # qu'une liste de matériel ou d'événements vient réellement de la base.
+    toolset = {step.get('tool') for step in steps}
+    groups = []
+    if any(k in q for k in ('matériel', 'materiel', 'stock', 'inventaire', 'disponible', 'dispo', 'article')):
+        groups.append({'search_equipment', 'get_equipment', 'check_availability'})
+    if any(k in q for k in ('événement', 'evenement', 'planning', 'calendrier')):
+        groups.append({'get_schedule', 'get_event'})
+    if any(k in q for k in ('emprunt', 'emprunts', 'retour', 'retours')):
+        groups.append({'list_borrows'})
+    if any(k in q for k in ('client', 'clients')):
+        groups.append({'search_clients'})
+    if any(k in q for k in ('statist', 'chiffres clés', 'chiffres cles')):
+        groups.append({'get_stats'})
+    if any(k in q for k in ('historique', 'activité', 'activite', 'journal', 'qui a fait', 'actions passées', 'actions passees')):
+        groups.append({'get_activity_logs'})
+    if any(k in q for k in ('commande', 'commandes', 'achat')):
+        groups.append({'list_material_orders'})
+    if any(k in q for k in ('kit', 'kits')):
+        groups.append({'list_kits'})
+    if any(k in q for k in ('checklist', 'tâche', 'tache', 'tâches', 'taches')):
+        groups.append({'get_event_tasks'})
+    if any(k in q for k in ('équipe', 'equipe', 'membre', 'assigné', 'assigne')):
+        groups.append({'search_staff'})
+    if groups and all(toolset & group for group in groups):
         return False
     import re
     low = reply.lower()
@@ -4925,10 +5310,12 @@ def _agent_reply_is_unverified(reply, steps, question):
         return True
     dates = re.findall(r'\b\d{1,2}/\d{1,2}(?:/\d{2,4})?\b', reply)
     bullets = [l.strip() for l in reply.split('\n')
-               if l.strip()[:2] in ('- ', '* ', '• ')]
+               if l.strip()[:2] in ('- ', '* ', '• ') or re.match(r'^\d+[.)]\s+', l.strip())]
     units = sum(1 for l in bullets
                 if any(c.isdigit() for c in l) and 'unit' in l.lower())
     if units >= 4:                       # liste de quantites fausse
+        return True
+    if len(bullets) >= 3 and any(k in q for k in ('liste', 'materiel', 'matériel', 'stock', 'inventaire')):
         return True
     if len(bullets) >= 3 and (dates or units >= 2):   # liste d'evenements/dates
         return True
@@ -4939,14 +5326,18 @@ def _agent_reply_is_unverified(reply, steps, question):
     return False
 
 
-_ACTION_TOOL_NAMES = frozenset({'create_borrow', 'return_borrow', 'create_event',
-                                'report_repair', 'mark_repaired'})
+WRITE_TOOL_NAMES = frozenset({'create_borrow', 'return_borrow', 'create_event', 'report_repair', 'mark_repaired',
+                              'create_equipment', 'update_equipment', 'save_client', 'update_event',
+                              'assign_event_staff', 'save_event_task', 'toggle_event_task', 'save_material_order', 'save_kit', 'save_kit_item', 'create_category'})
+_ACTION_TOOL_NAMES = WRITE_TOOL_NAMES
 _SUCCESS_CLAIM_WORDS = (
     'créé', 'cree', 'créée', 'creee', 'emprunté', 'emprunte', 'enregistré', 'enregistre',
     'retourné', 'retourne', 'effectué', 'effectue', 'supprimé', 'supprime',
     "c'est fait", 'cest fait', 'succès', 'succes', 'terminé', 'termine',
     'remis en stock', 'mise en réparation', 'passe en réparation', 'passé en réparation',
     'a bien été', 'a bien ete', 'est fait', 'avec succès', 'avec succes',
+    'ajouté', 'ajoute', 'modifié', 'modifie', 'assigné', 'assigne', 'enregistrée', 'enregistree',
+    'créée', 'creee', 'mise à jour', 'mis à jour', 'créé dans', 'cree dans',
 )
 _NEGATION_WORDS = ('aucun', 'aucune', 'rien', 'pas ', 'jamais', 'impossible',
                    'désolé', 'desole', 'échec', 'echec', 'refus', 'erreur')
@@ -4999,13 +5390,13 @@ def _agent_run(message, history):
         raise RuntimeError('not_configured')
     tools = _agent_tool_catalog()
     msgs = [{'role': 'system', 'content': _agent_system_prompt(tools)}]
-    for h in (history or [])[-AGENT_MAX_HISTORY:]:
-        if not isinstance(h, dict):
-            continue
-        role = h.get('role')
-        if role not in ('user', 'assistant'):
-            continue
-        content = str(h.get('content') or '').strip()[:4000]
+    # Ne compte que les échanges textuels : les lignes role=tool gardent les actions
+    # pour l'écran mais ne polluent pas le contexte envoyé au fournisseur.
+    prior = [h for h in (history or []) if isinstance(h, dict)
+             and h.get('role') in ('user', 'assistant') and str(h.get('content') or '').strip()]
+    for h in prior[-AGENT_MAX_HISTORY:]:
+        role = h['role']
+        content = str(h.get('content') or '').strip()[:1200]
         if content:
             msgs.append({'role': role, 'content': content})
     msgs.append({'role': 'user', 'content': message})
@@ -5025,7 +5416,7 @@ def _agent_run(message, history):
                              'content': f"Erreur : outil '{decision['tool']}' inconnu ou non autorisé pour ce compte. "
                                         "Utilise uniquement la liste des outils, ou réponds directement avec reply."})
                 continue
-            if decision['tool'] in {'create_borrow', 'return_borrow', 'create_event', 'report_repair', 'mark_repaired'}:
+            if decision['tool'] in WRITE_TOOL_NAMES:
                 token = secrets.token_urlsafe(24)
                 session['agent_pending'] = {'token': token, 'tool': decision['tool'],
                                             'params': decision['params'], 'user_id': current_user.id}
@@ -5138,6 +5529,9 @@ def api_agent_chat():
         msg = str(e)
         if '429' in msg or 'Too Many' in msg:
             return jsonify({'error': "Limite du plan gratuit Groq atteinte. Attends 30 secondes et réessaie."}), 429
+        if 'ai_http_400:' in msg:
+            detail = msg.split('ai_http_400:', 1)[1].strip()[:350]
+            return jsonify({'error': f"Le fournisseur IA rejette la requête (400). Vérifie GROQ_MODEL/OPENAI_MODEL et la configuration JSON. Détail fournisseur : {detail}"}), 502
         if '404' in msg or 'Not Found' in msg:
             if ai_provider() == 'groq':
                 detail = "Le modèle Groq demandé est introuvable. Vérifie GROQ_MODEL dans Render : pour Groq, le défaut du code est openai/gpt-oss-120b. Si GROQ_MODEL est défini, il remplace ce défaut. Redéploie après correction."
@@ -5179,7 +5573,7 @@ def api_agent_confirm():
             str(data.get('token') or ''), str(pending.get('token') or ''))):
         return jsonify({'error': 'Confirmation expirée ou invalide. Relancez la demande.'}), 400
     session.pop('agent_pending', None)
-    allowed = {'create_borrow', 'return_borrow', 'create_event', 'report_repair', 'mark_repaired'}
+    allowed = WRITE_TOOL_NAMES
     if pending.get('tool') not in allowed:
         return jsonify({'error': 'Action non autorisée.'}), 400
     result, label = _agent_exec(pending['tool'], pending.get('params') or {})

@@ -4,6 +4,7 @@ os.environ['FLASK_DEBUG'] = '1'
 os.environ['GROQ_API_KEY'] = 'test-key-fake'
 
 import app as A
+_REAL_AI_CHAT_MESSAGES = A._ai_chat_messages
 
 A.app.config['WTF_CSRF_ENABLED'] = False
 A.app.config['TESTING'] = True
@@ -38,7 +39,8 @@ with A.app.test_request_context('/assistant'):
     admin = A.User.query.filter_by(email='admin@imagine-events.com').first()
     login_user(admin)
     names = [t['name'] for t in A._agent_tool_catalog()]
-    check(len(names) == 16, f'admin: 16 outils (obtenu {len(names)})')
+    check(len(names) == 32, f'admin: 32 outils (obtenu {len(names)})')
+    check({'create_equipment', 'update_equipment', 'save_client', 'update_event', 'assign_event_staff', 'save_event_task', 'save_material_order', 'save_kit', 'save_kit_item', 'list_material_orders', 'list_kits', 'get_event_tasks', 'search_staff', 'list_categories', 'create_category', 'toggle_event_task'} <= set(names), 'outils métier étendus exposés')
     check('create_event' in names and 'create_borrow' in names, 'actions présentes pour admin')
     check('get_db_structure' in names and 'query_table' in names, 'admin: outils base de données présents')
 
@@ -152,6 +154,10 @@ with A.app.test_request_context('/assistant'):
     check('create_event' not in names and 'get_stats' not in names, 'staff: pas de create_event/get_stats')
     check('get_db_structure' not in names and 'query_table' not in names
           and 'get_activity_logs' not in names, 'staff: pas d\'accès base technique')
+    check(not {'create_equipment', 'update_equipment', 'save_client', 'update_event',
+               'assign_event_staff', 'save_event_task', 'save_material_order', 'save_kit',
+               'save_kit_item', 'create_category'} & set(names),
+          'staff: nouveaux outils d’écriture filtrés par permissions')
 # l'agent tente create_event avec un Staff -> refusé, jamais exécuté
 with A.app.app_context():
     n_events_before = A.Event.query.count()
@@ -396,5 +402,114 @@ r = client.post('/api/ai/agent', json={'message': 'bonjour'})
 check(r.status_code == 502 and 'GROQ_MODEL' in r.get_json().get('error', ''),
       '404 Groq expliqué avec la variable de modèle à vérifier')
 A._agent_run = old_run
+
+# Erreur 400 Groq sur response_format : réessaie une fois sans JSON mode.
+from unittest.mock import patch
+http_attempts = []
+class _MockAIResponse:
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def read(self): return b'{"choices":[{"message":{"content":"{\\"reply\\":\\"ok\\"}"}}]}'
+def _mock_provider(req, timeout):
+    payload = json.loads(req.data)
+    http_attempts.append(payload)
+    if len(http_attempts) == 1:
+        raise urllib.error.HTTPError(req.full_url, 400, 'Bad Request', {},
+                                     __import__('io').BytesIO(b'{"error":{"message":"response_format is not supported"}}'))
+    return _MockAIResponse()
+old_openai_key = os.environ.pop('OPENAI_API_KEY', None)
+old_ai_chat = A._ai_chat_messages
+A._ai_chat_messages = _REAL_AI_CHAT_MESSAGES
+try:
+    with A.app.test_request_context('/provider-test'):
+        with patch('urllib.request.urlopen', _mock_provider):
+            fallback_reply = A._ai_chat_messages([{'role':'system','content':'JSON'}, {'role':'user','content':'test'}])
+finally:
+    A._ai_chat_messages = old_ai_chat
+    if old_openai_key is not None: os.environ['OPENAI_API_KEY'] = old_openai_key
+check(fallback_reply == '{"reply":"ok"}' and len(http_attempts) == 2,
+      '400 response_format: fallback fournisseur sans erreur')
+check('response_format' in http_attempts[0] and 'response_format' not in http_attempts[1],
+      '400 response_format: seconde requête sans paramètre rejeté')
+check(http_attempts[0].get('reasoning_effort') == 'low',
+      'GPT-OSS: effort de raisonnement bas pour réduire coût et délai')
+
+# Garde-fou: un outil hors sujet (stats) ne justifie pas une liste inventée.
+check(A._agent_reply_is_unverified('1. Enceinte A\n2. Enceinte B\n3. Enceinte C',
+                                   [{'tool':'get_stats','ok':True}], 'liste le matériel technique'),
+      'anti-hallucination: refus d’une liste après un outil hors sujet')
+check(not A._agent_reply_is_unverified('1. Enceinte A\n2. Enceinte B\n3. Enceinte C',
+                                       [{'tool':'search_equipment','ok':True}], 'liste le matériel technique'),
+      'anti-hallucination: recherche matériel est une preuve pertinente')
+
+# ── 21. Nouveaux outils de gestion : permission, validation, confirmation et intégrité ──
+A._agent_rate.clear()
+with A.app.app_context():
+    admin_user = A.User.query.filter_by(email='admin@imagine-events.com').first()
+    staff_user = A.User.query.filter_by(email='staff@imagine-events.com').first()
+    cat = A.Category.query.first()
+    evt = A.Event.query.first()
+    with A.app.test_request_context('/assistant'):
+        from flask_login import login_user
+        login_user(admin_user)
+        categories, _ = A._agent_exec('list_categories', {})
+        check(categories['ok'] and isinstance(categories['categories'], list), 'outil list_categories retourne les catégories')
+        staff_search, _ = A._agent_exec('search_staff', {'query': 'staff'})
+        check(staff_search['ok'] and isinstance(staff_search['users'], list), 'outil search_staff retourne les membres autorisés')
+        created_eq, _ = A._agent_exec('create_equipment', {'name': 'Agent Test Mixer', 'total_quantity': 3,
+                                                            'category_id': cat.id if cat else None,
+                                                            'location': 'Studio'})
+        check(created_eq['ok'] and A.Equipment.query.filter_by(name='Agent Test Mixer').first().available_quantity == 3,
+              'outil create_equipment crée fiche + stock cohérent')
+        eq_new = A.Equipment.query.filter_by(name='Agent Test Mixer').first()
+        updated_eq, _ = A._agent_exec('update_equipment', {'equipment_id': eq_new.id, 'total_quantity': 5})
+        check(updated_eq['ok'] and eq_new.available_quantity == 5, 'outil update_equipment ajuste stock')
+        client_new, _ = A._agent_exec('save_client', {'name': 'Client Agent Test', 'email': 'agent-test@example.test'})
+        check(client_new['ok'] and A.db.session.get(A.Client, client_new['client_id']).email == 'agent-test@example.test',
+              'outil save_client crée fiche client')
+        if evt:
+            event_update, _ = A._agent_exec('update_event', {'event_id': evt.id, 'location': 'Lieu Agent'})
+            check(event_update['ok'] and evt.location == 'Lieu Agent', 'outil update_event modifie événement ciblé')
+            task_new, _ = A._agent_exec('save_event_task', {'event_id': evt.id, 'title': 'Tâche agent test', 'priority': 'high'})
+            check(task_new['ok'] and A.db.session.get(A.EventTask, task_new['task_id']).priority == 'high',
+                  'outil save_event_task crée tâche validée')
+            task_status, _ = A._agent_exec('toggle_event_task', {'event_id': evt.id, 'task_id': task_new['task_id'], 'done': True})
+            check(task_status['ok'] and A.db.session.get(A.EventTask, task_new['task_id']).status == 'done',
+                  'outil toggle_event_task termine la tâche')
+            task_list, _ = A._agent_exec('get_event_tasks', {'event_id': evt.id})
+            check(task_list['ok'] and any(t['id'] == task_new['task_id'] for t in task_list['tasks']),
+                  'outil get_event_tasks lit la checklist')
+            if staff_user:
+                assign, _ = A._agent_exec('assign_event_staff', {'event_id': evt.id, 'user_id': staff_user.id, 'role': 'Technicien'})
+                check(assign['ok'], 'outil assign_event_staff assigne le membre ciblé')
+        order_new, _ = A._agent_exec('save_material_order', {'title': 'Commande Agent Test', 'priority': 'haute'})
+        check(order_new['ok'] and A.db.session.get(A.MaterialOrder, order_new['order_id']).priority == 'haute',
+              'outil save_material_order crée commande')
+        orders_list, _ = A._agent_exec('list_material_orders', {})
+        check(orders_list['ok'] and any(x['id'] == order_new['order_id'] for x in orders_list['items']),
+              'outil list_material_orders liste la commande')
+        kit_new, _ = A._agent_exec('save_kit', {'name': 'Kit Agent Test'})
+        check(kit_new['ok'], 'outil save_kit crée kit')
+        item_new, _ = A._agent_exec('save_kit_item', {'kit_id': kit_new['kit_id'], 'equipment_id': eq_new.id, 'quantity': 2})
+        check(item_new['ok'] and A.KitItem.query.filter_by(kit_id=kit_new['kit_id'], equipment_id=eq_new.id).first().quantity == 2,
+              'outil save_kit_item met à jour la composition')
+        kit_list, _ = A._agent_exec('list_kits', {})
+        check(kit_list['ok'] and any(k['id'] == kit_new['kit_id'] for k in kit_list['items']),
+              'outil list_kits retourne sa composition')
+
+# Vérifie que les nouveaux outils d'écriture passent eux aussi par la confirmation serveur.
+A._agent_rate.clear()
+A._ai_chat_messages = lambda m, temperature=0.2: json.dumps({'tool': 'create_equipment', 'params': {'name': 'Equipment Confirm Gate'}})
+r = client.post('/api/ai/agent', json={'message': 'ajoute une fiche matériel'})
+d = r.get_json()
+check(r.status_code == 200 and d.get('pending_action', {}).get('tool') == 'create_equipment',
+      'nouveau write-tool suspendu à confirmation')
+with A.app.app_context():
+    check(A.Equipment.query.filter_by(name='Equipment Confirm Gate').first() is None,
+          'nouveau write-tool ne modifie pas la base avant confirmation')
+confirmed = client.post('/api/ai/agent/confirm', json={'token': d['pending_action']['token']})
+with A.app.app_context():
+    check(confirmed.status_code == 200 and A.Equipment.query.filter_by(name='Equipment Confirm Gate').first() is not None,
+          'nouveau write-tool exécuté après confirmation')
 
 print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')
