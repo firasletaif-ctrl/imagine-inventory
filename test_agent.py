@@ -4,6 +4,7 @@ os.environ['FLASK_DEBUG'] = '1'
 os.environ['GROQ_API_KEY'] = 'test-key-fake'
 
 import app as A
+_REAL_AI_CHAT_MESSAGES = A._ai_chat_messages
 
 A.app.config['WTF_CSRF_ENABLED'] = False
 A.app.config['TESTING'] = True
@@ -401,6 +402,37 @@ r = client.post('/api/ai/agent', json={'message': 'bonjour'})
 check(r.status_code == 502 and 'GROQ_MODEL' in r.get_json().get('error', ''),
       '404 Groq expliqué avec la variable de modèle à vérifier')
 A._agent_run = old_run
+
+# Erreur 400 Groq sur response_format : réessaie une fois sans JSON mode.
+from unittest.mock import patch
+http_attempts = []
+class _MockAIResponse:
+    def __enter__(self): return self
+    def __exit__(self, *args): pass
+    def read(self): return b'{"choices":[{"message":{"content":"{\\"reply\\":\\"ok\\"}"}}]}'
+def _mock_provider(req, timeout):
+    payload = json.loads(req.data)
+    http_attempts.append(payload)
+    if len(http_attempts) == 1:
+        raise urllib.error.HTTPError(req.full_url, 400, 'Bad Request', {},
+                                     __import__('io').BytesIO(b'{"error":{"message":"response_format is not supported"}}'))
+    return _MockAIResponse()
+old_openai_key = os.environ.pop('OPENAI_API_KEY', None)
+old_ai_chat = A._ai_chat_messages
+A._ai_chat_messages = _REAL_AI_CHAT_MESSAGES
+try:
+    with A.app.test_request_context('/provider-test'):
+        with patch('urllib.request.urlopen', _mock_provider):
+            fallback_reply = A._ai_chat_messages([{'role':'system','content':'JSON'}, {'role':'user','content':'test'}])
+finally:
+    A._ai_chat_messages = old_ai_chat
+    if old_openai_key is not None: os.environ['OPENAI_API_KEY'] = old_openai_key
+check(fallback_reply == '{"reply":"ok"}' and len(http_attempts) == 2,
+      '400 response_format: fallback fournisseur sans erreur')
+check('response_format' in http_attempts[0] and 'response_format' not in http_attempts[1],
+      '400 response_format: seconde requête sans paramètre rejeté')
+check(http_attempts[0].get('reasoning_effort') == 'low',
+      'GPT-OSS: effort de raisonnement bas pour réduire coût et délai')
 
 # Garde-fou: un outil hors sujet (stats) ne justifie pas une liste inventée.
 check(A._agent_reply_is_unverified('1. Enceinte A\n2. Enceinte B\n3. Enceinte C',

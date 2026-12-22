@@ -4036,19 +4036,21 @@ def _ai_chat_messages(messages, temperature=0.2):
         model = os.environ.get('GROQ_MODEL', 'openai/gpt-oss-120b')
     if not api_key:
         raise RuntimeError('not_configured')
-    data = json.dumps({
-        "model": model, "temperature": temperature, "response_format": {"type": "json_object"}, "messages": messages
-    }).encode('utf-8')
-    req = urllib.request.Request(
-        url, data=data,
-        headers={
-            'Authorization': 'Bearer ' + api_key,
-            'Content-Type': 'application/json',
-            'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
-        },
-        method='POST'
-    )
+    payload = {"model": model, "temperature": temperature,
+               "response_format": {"type": "json_object"}, "messages": messages}
+    if url.startswith('https://api.groq.com/') and model in ('openai/gpt-oss-20b', 'openai/gpt-oss-120b'):
+        payload['reasoning_effort'] = 'low'  # moins de tokens/latence; format accepté par GPT-OSS
+    headers = {
+        'Authorization': 'Bearer ' + api_key,
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
+    }
     import time
+    import urllib.error
+    def _request(body):
+        return urllib.request.Request(url, data=json.dumps(body).encode('utf-8'),
+                                      headers=headers, method='POST')
+    req = _request(payload)
     for attempt in range(2):
         try:
             remaining = getattr(_agent_deadline, 'value', None) if (has_request_context() and request.path == '/api/ai/agent') else None
@@ -4057,12 +4059,31 @@ def _ai_chat_messages(messages, temperature=0.2):
                 raise TimeoutError('agent total time budget exhausted')
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content'].strip()
+        except urllib.error.HTTPError as e:
+            body = e.read().decode('utf-8', errors='replace')[:1200]
+            if e.code == 429 and attempt < 1:
+                time.sleep(1)
+                continue
+            # Sommige révisions de proxy/OpenAI compatibles rejettent JSON mode.
+            # Réessaie une fois sans response_format; le prompt exige toujours du JSON.
+            if e.code == 400 and 'response_format' in payload and ('response_format' in body.lower() or 'json_object' in body.lower()):
+                fallback = dict(payload)
+                fallback.pop('response_format', None)
+                fallback_req = _request(fallback)
+                try:
+                    with urllib.request.urlopen(fallback_req, timeout=timeout) as resp:
+                        return json.loads(resp.read().decode('utf-8'))['choices'][0]['message']['content'].strip()
+                except urllib.error.HTTPError as fallback_error:
+                    detail = fallback_error.read().decode('utf-8', errors='replace')[:600]
+                    raise RuntimeError(f'ai_http_{fallback_error.code}: {detail}') from fallback_error
+            raise RuntimeError(f'ai_http_{e.code}: {body}') from e
         except Exception as e:
             is_429 = '429' in str(e) or 'Too Many' in str(e)
             if is_429 and attempt < 1:
                 time.sleep(1)
                 continue
             raise
+
 
 
 def _extract_json_array(text):
@@ -5508,6 +5529,9 @@ def api_agent_chat():
         msg = str(e)
         if '429' in msg or 'Too Many' in msg:
             return jsonify({'error': "Limite du plan gratuit Groq atteinte. Attends 30 secondes et réessaie."}), 429
+        if 'ai_http_400:' in msg:
+            detail = msg.split('ai_http_400:', 1)[1].strip()[:350]
+            return jsonify({'error': f"Le fournisseur IA rejette la requête (400). Vérifie GROQ_MODEL/OPENAI_MODEL et la configuration JSON. Détail fournisseur : {detail}"}), 502
         if '404' in msg or 'Not Found' in msg:
             if ai_provider() == 'groq':
                 detail = "Le modèle Groq demandé est introuvable. Vérifie GROQ_MODEL dans Render : pour Groq, le défaut du code est openai/gpt-oss-120b. Si GROQ_MODEL est défini, il remplace ce défaut. Redéploie après correction."
