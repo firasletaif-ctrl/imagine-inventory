@@ -3746,7 +3746,7 @@ def generate_ai_recap(evt, matos_lines, team_lines):
     elif groq_key:
         url = 'https://api.groq.com/openai/v1/chat/completions'
         api_key = groq_key
-        model = os.environ.get('GROQ_MODEL', 'llama-3.3-70b-versatile')
+        model = os.environ.get('GROQ_MODEL', 'openai/gpt-oss-120b')
     if not api_key:
         return None
     notes = (evt.description or '').strip() or '(aucune note saisie)'
@@ -4033,7 +4033,7 @@ def _ai_chat_messages(messages, temperature=0.2):
         model = os.environ.get('OPENAI_MODEL', 'gpt-4o-mini')
     elif groq_key:
         url, api_key = 'https://api.groq.com/openai/v1/chat/completions', groq_key
-        model = os.environ.get('GROQ_MODEL', 'llama-3.3-70b-versatile')
+        model = os.environ.get('GROQ_MODEL', 'openai/gpt-oss-120b')
     if not api_key:
         raise RuntimeError('not_configured')
     data = json.dumps({
@@ -5138,6 +5138,12 @@ def api_agent_chat():
         msg = str(e)
         if '429' in msg or 'Too Many' in msg:
             return jsonify({'error': "Limite du plan gratuit Groq atteinte. Attends 30 secondes et réessaie."}), 429
+        if '404' in msg or 'Not Found' in msg:
+            if ai_provider() == 'groq':
+                detail = "Le modèle Groq demandé est introuvable. Vérifie GROQ_MODEL dans Render : pour Groq, le défaut du code est openai/gpt-oss-120b. Si GROQ_MODEL est défini, il remplace ce défaut. Redéploie après correction."
+            else:
+                detail = "Le modèle ou endpoint OpenAI demandé est introuvable. Vérifie OPENAI_MODEL et la configuration de la clé, puis redéploie."
+            return jsonify({'error': detail}), 502
         try:
             db.session.rollback()
         except Exception:

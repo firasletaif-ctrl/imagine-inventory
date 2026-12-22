@@ -385,5 +385,16 @@ check(confirmed.status_code == 200 and result['steps'][0]['ok'] is False,
 check('introuvable' in result.get('reply', ''), 'action invalide: erreur réelle visible')
 check(len(fake_fail) == 1, 'aucun second appel modèle avant confirmation')
 
+# ── 20. Erreur 404 fournisseur : message actionnable pour le modèle Groq ──
+import urllib.error
+A._agent_rate.clear()
+old_run = A._agent_run
+def fail_404(*args, **kwargs):
+    raise urllib.error.HTTPError('https://api.groq.com/openai/v1/chat/completions', 404, 'Not Found', {}, None)
+A._agent_run = fail_404
+r = client.post('/api/ai/agent', json={'message': 'bonjour'})
+check(r.status_code == 502 and 'GROQ_MODEL' in r.get_json().get('error', ''),
+      '404 Groq expliqué avec la variable de modèle à vérifier')
+A._agent_run = old_run
 
 print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')
