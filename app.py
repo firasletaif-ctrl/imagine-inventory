@@ -4463,8 +4463,13 @@ def _tool_get_schedule(p):
         return {'ok': False, 'error': 'date_to est avant date_from.'}
     if (end - start).days > 366:
         end = start + timedelta(days=366)
-    evts = Event.query.filter(Event.event_date <= end,
-                              db.or_(Event.end_date.is_(None), Event.end_date >= start))
+    # Un événement d'un seul jour doit être retenu par sa date de début même si
+    # une ancienne donnée a un end_date incohérent; un multi-jours ne chevauche
+    # la fenêtre que si sa vraie date de fin la traverse.
+    evts = Event.query.filter(db.or_(
+        db.and_(Event.event_date >= start, Event.event_date <= end),
+        db.and_(Event.event_date < start, Event.end_date.isnot(None), Event.end_date >= start)
+    ))
     # Periode passee : du plus recent au plus ancien (ce qui s'est passe en premier).
     evts = evts.order_by(Event.event_date.desc() if period == 'past'
                          else Event.event_date.asc(), Event.start_time)
@@ -5412,6 +5417,8 @@ def _agent_compact_result(result, max_chars=2000):
 def _agent_schedule_params(message, params):
     """Résout les dates relatives côté serveur pour éviter les déductions erronées du modèle."""
     text = (message or '').lower()
+    # Tolère des fautes fréquentes vues dans le chat (ex. « deamin »).
+    text = re.sub(r'\bdeamin\b|\bdemainn\b', 'demain', text)
     target = None
     if any(x in text for x in ('après-demain', 'apres-demain', 'après demain', 'apres demain')):
         target = today_tn() + timedelta(days=2)
@@ -5477,9 +5484,12 @@ def _agent_run(message, history):
                         if isinstance(res.get(key), list): evidence_count = len(res[key]); break
                     if not evidence_count and any(isinstance(res.get(k), dict) for k in ('equipment', 'event', 'stats')):
                         evidence_count = 1
+            step_detail = str(res.get('error') or '')[:200]
+            if decision['tool'] == 'get_schedule' and res.get('ok'):
+                step_detail = f"{evidence_count} événement(s) — {res.get('period', '')}"[:180]
             steps.append({'tool': decision['tool'], 'label': label,
                           'ok': bool(res.get('ok', True)), 'evidence_count': evidence_count,
-                          'detail': str(res.get('error') or '')[:200]})
+                          'detail': step_detail})
             msgs.append({'role': 'assistant', 'content': text[:2000]})
             msgs.append({'role': 'user',
                          'content': f"RÉSULTAT DE L'OUTIL {decision['tool']} :\n"

@@ -462,7 +462,7 @@ def _mock_tomorrow(messages, temperature=0.2):
         return json.dumps({'reply':'Aucun événement prévu demain.'})
     return json.dumps({'reply':'Demain, Evenement Demain AntiFaux est prévu à 10:00.'})
 A._ai_chat_messages = _mock_tomorrow
-r = client.post('/api/ai/agent', json={'message':'demain quels sont les évènements ?'})
+r = client.post('/api/ai/agent', json={'message':'deamin quels sont les évènements ?'})
 d = r.get_json()
 check(r.status_code == 200 and len(fake_tomorrow) == 3, 'demain: recherche forcée et faux « aucun événement » corrigé')
 check('Evenement Demain AntiFaux' in fake_tomorrow[1][-1]['content'], 'demain: résultat d’événement exact injecté')
