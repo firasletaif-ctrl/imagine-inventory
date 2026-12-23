@@ -3817,7 +3817,7 @@ def _ai_post(cfg, payload, timeout, tag='AGENT'):
     except urllib.error.HTTPError as e:
         status = e.code
         try:
-            body = _ai_redact(e.read().decode('utf-8', errors='replace'))[:1200]
+            body = _ai_redact(e.read().decode('utf-8', errors='replace'))[:20000]
         except Exception:
             body = ''
         extra = ' détail=' + ' '.join(body.split())[:300]
@@ -4140,6 +4140,31 @@ def _ai_chat(prompt, system='Tu es un assistant interne.', temperature=0.2):
         temperature)
 
 
+def _ai_native_call(raw):
+    """Traduit un appel d'outil natif {name, arguments} en {tool, params}, sinon None.
+    Accepte aussi un corps d'erreur Groq, où l'appel est dans error.failed_generation."""
+    def load(value):
+        if not isinstance(value, str):
+            return value
+        i, j = value.find('{'), value.rfind('}')
+        try:
+            return json.loads(value[i:j + 1]) if 0 <= i < j else None
+        except ValueError:
+            return None
+    data = load(raw)
+    if isinstance(data, dict) and isinstance(data.get('error'), dict):
+        data = load(data['error'].get('failed_generation'))
+    if not isinstance(data, dict):
+        return None
+    if data.get('tool'):
+        name, params = data['tool'], data.get('params')
+    else:
+        name, params = data.get('name'), load(data.get('arguments'))
+    if not isinstance(name, str) or not name.strip():
+        return None
+    return {'tool': name.strip().split('.')[-1], 'params': params if isinstance(params, dict) else {}}
+
+
 def _ai_chat_messages(messages, temperature=0.2):
     """Appel IA avec une liste COMPLETE de messages [{role, content}] (system,
     user, assistant) — sert a la boucle multi-tours de l'assistant integre.
@@ -4175,7 +4200,7 @@ def _ai_chat_messages(messages, temperature=0.2):
             raise TimeoutError('agent_deadline')
         return left
 
-    rate_retried = False
+    rate_retried = tool_retried = False
     while True:
         left = _time_left()
         try:
@@ -4188,6 +4213,21 @@ def _ai_chat_messages(messages, temperature=0.2):
                     rate_retried = True
                     time.sleep(e.retry_after)
                     continue
+            # GPT-OSS tente parfois un appel d'outil NATIF ; Groq le rejette (« Tool choice is none,
+            # but model called a tool ») mais joint l'appel voulu : on le traduit dans notre protocole.
+            if e.status == 400 and any(k in e.body.lower() for k in ('tool_use_failed', 'tool choice is none')):
+                call = _ai_native_call(e.body)
+                if call:
+                    app.logger.info('[AGENT] appel natif rejeté par le fournisseur, récupéré : %s', call['tool'])
+                    return json.dumps(call, ensure_ascii=False)
+                if not tool_retried:
+                    tool_retried = True
+                    payload['messages'] = messages + [{'role': 'user', 'content': (
+                        "N'utilise aucun appel de fonction natif : écris seulement un objet JSON dans ta réponse, "
+                        "comme l'indique le protocole.")}]
+                    continue
+                if in_agent:
+                    return ''  # la boucle agent consulte alors la base elle-même
             # Certains proxys/modèles rejettent le mode JSON, et Groq répond 400
             # json_validate_failed si la sortie est coupée : un essai sans response_format.
             if e.status == 400 and 'response_format' in payload and any(
@@ -4197,6 +4237,11 @@ def _ai_chat_messages(messages, temperature=0.2):
             raise
     choice = data['choices'][0]
     content = (choice['message'].get('content') or '').strip()
+    native = choice['message'].get('tool_calls')
+    if not content and native:
+        call = _ai_native_call(json.dumps(native[0].get('function') or {}))
+        if call:
+            return json.dumps(call, ensure_ascii=False)
     # Sortie coupée : ni réponse vide, ni moitié d'objet JSON affichée à l'utilisateur.
     if choice.get('finish_reason') == 'length' and (
             not content or (content.startswith('{') and _agent_parse(content) is None)):
@@ -5318,7 +5363,7 @@ AGENT_SYSTEM_PROMPT = """Tu es l'assistant IA d'Imagine Inventory, dépôt de ma
 Date du jour : {date_jour} (Tunisie). Utilisateur : {nom} (prénom : {prenom}), rôle « {role} ».
 
 PROTOCOLE — réponds UNIQUEMENT par un objet JSON :
-- outil : {{"tool": "nom", "params": {{...}}}} (un seul à la fois)
+- outil : {{"tool": "nom", "params": {{...}}}} (un seul à la fois, écrit en texte, jamais en appel natif)
 - réponse : {{"reply": "texte en français"}}
 
 OUTILS :
@@ -5370,6 +5415,10 @@ def _agent_parse(text):
                 'params': obj.get('params') if isinstance(obj.get('params'), dict) else {}}
     if 'reply' in obj:
         return {'type': 'reply', 'reply': str(obj.get('reply') or '')}
+    if 'arguments' in obj:  # format natif écrit en texte
+        call = _ai_native_call(json.dumps(obj))
+        if call:
+            return {'type': 'tool', **call}
     return None
 
 
@@ -5602,9 +5651,17 @@ _LOOKUP_STOP = frozenset(
 def _agent_auto_lookup(message, refs):
     """Lecture que le SERVEUR lance quand le modèle répond sans consulter la base.
     Retourne (outil, paramètres), ou None si la question ne vise pas la base."""
-    event = next((r for r in refs if r.startswith('événement ')), None)
-    if event and _agent_has_word(message, ('staff', 'équipe', 'equipe', 'membre', 'membres', 'checklist', 'tâches', 'taches')):
-        return 'get_event', {'event_id': int(event.split()[1])}
+    if _agent_has_word(message, ('staff', 'staffs', 'équipe', 'equipe', 'équipes', 'equipes', 'personnel',
+                                 'membre', 'membres', 'checklist', 'tâche', 'tâches', 'tache', 'taches')):
+        # Événement nommé dans la question, sinon le dernier dont on a parlé.
+        text = f' {_agent_norm(message)} '
+        for evt in Event.query.order_by(Event.event_date.desc()).limit(200):
+            title = _agent_norm(evt.title)
+            if len(title) > 2 and f' {title} ' in text:
+                return 'get_event', {'event_id': evt.id}
+        event = next((r for r in refs if r.startswith('événement ')), None)
+        if event:
+            return 'get_event', {'event_id': int(event.split()[1])}
     if _agent_has_word(message, ('emprunt', 'emprunts', 'emprunté', 'empruntés', 'retard')):
         return 'list_borrows', {'status': 'outstanding'}
     if _agent_has_word(message, ('événement', 'evenement', 'événements', 'evenements', 'évènement', 'évènements',
@@ -5895,14 +5952,15 @@ def _agent_loop(message, history):
             continue
         # ── Reponse finale (protocole reply, ou texte libre hors protocole) ──
         reply = decision['reply'] if (decision and decision['type'] == 'reply') \
-            else (text.strip() or "Désolé, je n'ai pas compris. Reformule ta demande.")
+            else ('' if text.lstrip().startswith('{') else text.strip())  # jamais de JSON brut à l'écran
         # Garde-fous (UNE seule correction par requete, tous confondus ; le modele doit repasser par la base) :
         # 1) donnees factuelles SANS aucun outil -> inventees
         # 2) succes d'ACTION annonce SANS outil d'action reussi -> mensonge
         reply = re.sub(r'(?m)^[ \t]*[-*•][ \t]*(?:\n|\Z)', '', reply).strip() or reply  # puces vides
         violation = None
         ungrounded = _agent_is_ungrounded(reply, steps, message)
-        announcement = _agent_is_announcement(reply)
+        # Réponse vide ou illisible : traitée comme une annonce sans suite.
+        announcement = not reply.strip() or _agent_is_announcement(reply)
         if corrected:
             # Après une lecture lancée par le serveur, tout chiffre doit venir de son résultat.
             def numbers(text): return {int(n) for n in re.findall(r'\d+', text)}
@@ -5943,7 +6001,7 @@ def _agent_loop(message, history):
                     "avec les événements réellement retournés; ne dis pas qu'il n'y en a aucun.")
             elif violation == 'announce':
                 correction = (
-                    "RÈGLE NON RESPECTÉE : tu as annoncé une recherche ou une action sans la lancer. Rien ne se passera "
+                    "RÈGLE NON RESPECTÉE : ta réponse est vide, ou annonce une recherche ou une action sans la lancer. Rien ne se passera "
                     "après ta réponse : appelle l'outil MAINTENANT avec {\"tool\": ..., \"params\": ...}.")
             elif violation == 'id':
                 correction = (

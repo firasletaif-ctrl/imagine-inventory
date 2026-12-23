@@ -786,6 +786,33 @@ with A.app.app_context():
 for text in ('Voici les emprunts en cours :\n- 2 chaises', 'Bonjour !', 'Quel article cherchez-vous ?', 'Il y a 20 chaises.'):
     check(not A._agent_is_announcement(text), f'pas une annonce: « {text[:30]} »')
 
+# ── 25quater. Cas réels : appel natif rejeté par Groq, réponse vide, « staffs » ──
+def rejected(generation=None):
+    err = {'message': 'Tool choice is none, but model called a tool', 'type': 'invalid_request_error', 'code': 'tool_use_failed'}
+    if generation is not None: err['failed_generation'] = generation
+    return lambda: http_error(400, json.dumps({'error': err}))
+native_call = json.dumps({'name': 'functions.get_event', 'arguments': {'event_id': chebe_id}})
+r, sent = ask('qules ont ses staff', rejected(native_call), lambda: _Resp('{"reply":"Staff : Admin Imagine."}'))
+d = r.get_json()
+check(r.status_code == 200 and d['steps'][0]['tool'] == 'get_event' and d['reply'] == 'Staff : Admin Imagine.' and len(sent) == 2,
+      'appel natif rejeté: récupéré et exécuté, sans appel IA en plus')
+r, sent = ask('qules ont ses staff', rejected())
+check(r.status_code == 200 and 'Admin Imagine' in r.get_json()['reply'], 'appel natif irrécupérable: le serveur affiche le vrai staff')
+for question in ('qules sont les staffs', 'qui est le staff de chebe'):
+    r, sent = ask(question, lambda: _Resp(''))
+    check('Admin Imagine' in r.get_json()['reply'], f'réponse vide à « {question} »: vrai staff affiché')
+r, sent = ask('bonjour', lambda: _Resp(''), lambda: _Resp('{"reply":"Bonjour !"}'))
+check(r.get_json()['reply'] == 'Bonjour !', 'réponse vide: une relance suffit')
+r, sent = ask('bonjour', lambda: _Resp('{"foo": 1}'))
+check('foo' not in r.get_json()['reply'] and r.get_json()['reply'], 'JSON inconnu: jamais affiché brut')
+with A.app.app_context(): before = A.Event.query.count()
+r, sent = ask('crée un événement gala demain', rejected(json.dumps({'name': 'create_event', 'arguments': json.dumps({'title': 'Gala', 'event_date': '2027-01-05'})})))
+with A.app.app_context():
+    check(r.get_json().get('pending_action', {}).get('tool') == 'create_event' and A.Event.query.count() == before,
+          'écriture en appel natif: confirmation toujours exigée')
+r, sent = ask('bonjour', rejected(json.dumps({'name': 'drop_database', 'arguments': {}})), lambda: _Resp('{"reply":"ok"}'))
+check(r.get_json()['steps'] == [] and 'inconnu ou non autorisé' in sent[1]['payload']['messages'][-1]['content'], 'appel natif inconnu: refusé')
+
 # ── 26. Route de diagnostic ──
 def health(c, *outcomes, reset=True):
     if reset:
