@@ -854,6 +854,62 @@ check(len(r.get_json()['steps']) == 2 and len(sent) == 2, 'deux recherches en un
 r, sent = ask('emprunte et pirate', lambda: _Resp(json.dumps({'tools': [borrow(rcf, 1), {'tool': 'drop_all', 'params': {}}]})), lambda: _Resp('{"reply":"Impossible."}'))
 check('pending_action' not in r.get_json(), 'groupe contenant un outil inconnu: refusé en entier')
 
+# ── 25sexies. Fautes de frappe, dates, enchaînement d'étapes ──
+import random
+with A.app.app_context():
+    for typed, wanted in (('qules sont les staf de l evenemetns', 'staff evenement'), ('deamin quels evenment', 'demain evenement'),
+                          ('evennement apre demin', 'evenement demain'), ('stok de chese', 'stock chaise'), ('matos de sonno', 'materiel sono'),
+                          ('empreinte 2 anseinte pr vendrdi', 'emprunte enceinte vendredi'), ('anprunte 2 micrro', 'emprunte micro'),
+                          ('supprme le clien', 'supprime client'), ('plannig samdi', 'planning samedi'), ('ghodwa event', 'demain evenement'),
+                          ('le staff de cheeb', 'staff chebe')):
+        fixed = A._agent_read_message(typed)[0]
+        check(set(wanted.split()) <= set(fixed.split()), f'fautes: « {typed} » -> « {fixed} »')
+    for good in ('je demande une table pour la salle', 'comment ca marche', 'quel est le numero du client', 'cable et table',
+                 'reunion dimanche matin a l hotel', 'il faut livrer avant midi', 'on change la date de fin', 'le montant du devis',
+                 'peux tu expliquer comment faire une sauvegarde', 'la camionnette part a huit heure', 'il manque du monde ce soir',
+                 'bonjour tu va bien', 'qui a la cle du depot', 'le chauffeur est malade', 'donne moi un conseil pour la pluie'):
+        check(A._agent_read_message(good)[0] == A._agent_norm(good), f'phrase correcte inchangée: « {good} »')
+    sample = [w for w in sorted(A._FRENCH_WORDS)[::10] if w not in A._AGENT_ALIASES]
+    altered = [w for w in sample if A._agent_read_message(w)[0] != A._agent_norm(w)]
+    check(len(sample) > 1500 and not altered, f'{len(sample)} mots français réels: aucun déformé ({altered[:5]})')
+    # Mesure : une faute aléatoire par mot (oubli, doublon, inversion, touche voisine).
+    rng = random.Random(7); near = dict(zip('azertyuiopqsdfghjklmwxcvbn', 'zertyuiopmsdfghjklmpxcvbn,'))
+    total = right = 0
+    for word in sorted(w for w in A._AGENT_CORE_WORDS if len(w) >= 6 and w.isalpha()):
+        for _ in range(20):
+            i = rng.randrange(1, len(word) - 1)
+            bad = rng.choice((word[:i] + word[i+1:], word[:i] + word[i] + word[i:], word[:i] + word[i+1] + word[i] + word[i+2:],
+                              word[:i] + near.get(word[i], 'e').replace(',', 'b') + word[i+1:]))
+            got = A._close_word(bad, A._AGENT_CORE_WORDS) or bad
+            total += 1; right += got == word or got[:5] == word[:5]
+    check(right / total > 0.93, f'fautes générées: {right}/{total} comprises ({100 * right // total} %)')
+    A.db.session.add(A.Client(name='Banque Zitouna')); A.db.session.commit()
+    check(A._tool_search_clients({'query': 'banqe zitona'})['items'][0]['name'] == 'Banque Zitouna', 'client retrouvé malgré les fautes')
+    check(A._tool_search_staff({'query': 'admn imagin'})['count'] >= 1, 'membre retrouvé malgré les fautes')
+    today = A.today_tn()
+    hint = ' '.join(A._agent_dates_hint('jusqu a vendredi'))
+    friday = today + timedelta(days=(4 - today.weekday()) % 7 or 7)
+    check(friday.isoformat() in hint and friday.weekday() == 4, 'date exacte de « vendredi » fournie au modèle')
+    check(A._agent_schedule_params('evenemen dmain ' + A._agent_read_message('evenemen dmain')[0], {})['date_from'] == (today + timedelta(days=1)).isoformat(),
+          '« dmain » interrogé à la bonne date')
+r, sent = ask('qi est le staf de cheeb', lambda: _Resp('{"tool":"get_event","params":{}}'), lambda: _Resp('{"reply":"Admin Imagine."}'))
+check(r.get_json()['steps'][0]['ok'] and f'événement {chebe_id} = chebe' in sent[0]['payload']['messages'][-1]['content'],
+      'événement mal orthographié: retrouvé sans demander l’ID')
+r, sent = ask('crée le gala Omega demain et emprunte 2 enceintes pour lui', lambda: _Resp(json.dumps({
+    'tool': 'create_event', 'params': {'title': 'Gala Omega', 'event_date': back}, 'suite': 'emprunter 2 enceintes RCF pour Gala Omega'})))
+act = r.get_json()['pending_action']
+check(act['suite'].startswith('emprunter'), 'enchaînement: étape suivante annoncée avant confirmation')
+c = client.post('/api/ai/agent/confirm', json={'token': act['token']}).get_json()
+with A.app.app_context(): omega = A.Event.query.filter_by(title='Gala Omega').first().id
+check(c['next'] == 'emprunter 2 enceintes RCF pour Gala Omega', 'enchaînement: étape suivante transmise après réussite')
+follow = borrow(rcf, 2); follow['params']['event_id'] = omega
+r, sent = ask('Suite : ' + c['next'], lambda: _Resp(json.dumps(follow)))
+check(f'événement {omega} = Gala Omega' in sent[0]['payload']['messages'][-1]['content'], 'enchaînement: id du nouvel événement connu')
+check('Gala Omega' in r.get_json()['pending_action']['details'], 'enchaînement: 2e étape soumise à sa propre confirmation')
+r, sent = ask('emprunte 99 consoles puis préviens', lambda: _Resp(json.dumps({**borrow(yam, 99), 'suite': 'autre chose'})))
+c = client.post('/api/ai/agent/confirm', json={'token': r.get_json()['pending_action']['token']}).get_json()
+check(c['steps'][0]['ok'] is False and c['next'] == '', 'enchaînement: arrêté si une étape échoue')
+
 # ── 26. Route de diagnostic ──
 def health(c, *outcomes, reset=True):
     if reset:
