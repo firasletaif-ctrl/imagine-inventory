@@ -38,8 +38,8 @@ for rule in sorted(m.app.url_map.iter_rules(), key=lambda x: str(x)):
     if 'GET' not in rule.methods or rule.arguments:
         continue
     url = str(rule)
-    if url.startswith(('/static', '/uploads')) or url in ('/logout', '/calendar.ics', '/cron/daily'):
-        # These routes require a signed query-string key, not an ordinary login.
+    if url.startswith(('/static', '/uploads')) or url in ('/logout', '/calendar.ics', '/cron/daily', '/api/ai/agent/health'):
+        # Signed query-string key required, or (health) a real call to the AI provider.
         skipped.append(url); continue
     try:
         resp = c.get(url, follow_redirects=False)

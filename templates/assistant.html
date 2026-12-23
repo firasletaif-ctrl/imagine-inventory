@@ -95,7 +95,8 @@
     <header class="ag-header">
         <div class="ag-avatar">🤖</div>
         <div style="min-width:0">
-            <h1>Assistant IA <button type="button" id="agNewChat" class="ag-chip" style="margin-left:8px">Nouvelle conversation</button></h1>
+            <h1>Assistant IA <button type="button" id="agNewChat" class="ag-chip" style="margin-left:8px">Nouvelle conversation</button>
+                {% if has_perm('manage_database', 'manage_users') %}<button type="button" id="agHealth" class="ag-chip">Tester la connexion IA</button>{% endif %}</h1>
             <div class="ag-sub">
                 {% if ai_ready %}
                 <span class="ag-dot on"></span>
@@ -265,7 +266,7 @@
             var d = await r.json();
             hideTyping();
             if (!r.ok || d.error) {
-                addMsg('err', d.error || 'Erreur inattendue. Réessaie.');
+                addMsg('err', d.error || 'Erreur inattendue (HTTP ' + r.status + ').');
             } else {
                 addSteps(d.steps);
                 addMsg('bot', (d.reply || '').trim() || '…');
@@ -296,6 +297,24 @@
             if (!r.ok) throw new Error(d.error || 'Impossible de réinitialiser la conversation.');
             initial = []; msgsEl.innerHTML = ''; chips.style.display = ''; welcome();
         } catch(e) { addMsg('err', e.message || 'Erreur réseau.'); }
+    });
+    var healthBtn = document.getElementById('agHealth');  // administrateurs uniquement
+    if (healthBtn) healthBtn.addEventListener('click', async function () {
+        healthBtn.disabled = true;
+        try {
+            var res = await fetch('/api/ai/agent/health', { headers: { 'Accept': 'application/json' } });
+            var data = null;
+            try { data = await res.json(); } catch (_) {}
+            if (!data) { addMsg('err', 'Réponse serveur illisible (HTTP ' + res.status + ').'); return; }
+            var lines = [];
+            if (data.provider) lines.push('- Fournisseur : ' + (data.provider === 'openai' ? 'OpenAI' : 'Groq'), '- Modèle : ' + data.model);
+            if (data.http_status) lines.push('- Code HTTP du fournisseur : ' + data.http_status);
+            if (data.latency_ms) lines.push('- Latence : ' + data.latency_ms + ' ms');
+            if (res.ok && data.ok) addMsg('bot', '**Connexion IA opérationnelle**\n' + lines.join('\n'));
+            else addMsg('err', [data.error || 'Erreur HTTP ' + res.status].concat(lines).join('\n'));
+        } catch (e) {
+            addMsg('err', 'Impossible de joindre le serveur. Vérifie ta connexion.');
+        } finally { healthBtn.disabled = false; }
     });
     form.addEventListener('submit', function (e) { e.preventDefault(); send(input.value); });
     input.addEventListener('input', autoGrow);
