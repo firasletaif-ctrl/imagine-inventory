@@ -760,6 +760,32 @@ check(len(sent) == 3 and r.get_json()['reply'].endswith('sans-nom@test.tn'), 'su
 check(A._agent_asks_for_id("Firas, pour obtenir le staff, indique-moi l'ID exact de l'événement.")
       and not A._agent_asks_for_id("L'événement 42 a pour staff : Firas."), 'demande d’ID reconnue')
 
+# ── 25ter. « Recherche en cours… » : le serveur consulte la base à la place du modèle ──
+wait = '{"reply":"Recherche du stock de chaises en cours..."}'
+r, sent = ask('quel est le stock de chaises', lambda: _Resp(wait))
+d = r.get_json()
+check('en cours' not in d['reply'] and '20 disponible(s)' in d['reply'] and 'Chaises pliantes' in d['reply'],
+      'annonce répétée: vrai stock affiché par le serveur')
+check(len(sent) == 2 and d['steps'][0]['tool'] == 'search_equipment', 'annonce: base consultée, 2 appels IA au plus')
+r, sent = ask('quel est le stock de chaises', lambda: _Resp(wait), lambda: _Resp('{"reply":"Il y a 20 chaises disponibles."}'))
+check(r.get_json()['reply'] == 'Il y a 20 chaises disponibles.' and 'Chaises pliantes' in sent[1]['payload']['messages'][-1]['content'],
+      'annonce unique: le modèle répond avec les données lues par le serveur')
+r, sent = ask('combien de chaises', lambda: _Resp(json.dumps({'reply': fake_stock})))
+check('120' not in r.get_json()['reply'] and '20 disponible(s)' in r.get_json()['reply'], 'chiffres inventés deux fois: vrai stock affiché')
+r, sent = ask('quels événements demain ?', lambda: _Resp('{"reply":"Je vais consulter le planning."}'))
+check('chebe' in r.get_json()['reply'] and r.get_json()['steps'][0]['tool'] == 'get_schedule', 'annonce planning: vrais événements affichés')
+r, sent = ask('quels sont ses staff', lambda: _Resp('{"reply":"Un instant, je vérifie…"}'))
+check('Admin Imagine' in r.get_json()['reply'], 'annonce staff: vrai staff du dernier événement affiché')
+r, sent = ask('quels emprunts en cours', lambda: _Resp('{"reply":"Recherche en cours…"}'))
+check(r.get_json()['steps'][0]['tool'] == 'list_borrows' and 'mprunt' in r.get_json()['reply'], 'annonce emprunts: vraie liste affichée')
+with A.app.app_context():
+    before = A.Event.query.count()
+r, sent = ask('crée un événement gala demain', lambda: _Resp('{"reply":"Je vais créer l\'événement."}'))
+with A.app.app_context():
+    check(A.Event.query.count() == before and "rien n'a été modifié" in r.get_json()['reply'], 'annonce d’action: rien créé, dit clairement')
+for text in ('Voici les emprunts en cours :\n- 2 chaises', 'Bonjour !', 'Quel article cherchez-vous ?', 'Il y a 20 chaises.'):
+    check(not A._agent_is_announcement(text), f'pas une annonce: « {text[:30]} »')
+
 # ── 26. Route de diagnostic ──
 def health(c, *outcomes, reset=True):
     if reset:
