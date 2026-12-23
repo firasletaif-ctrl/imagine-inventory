@@ -296,6 +296,7 @@
 var EVENTS = {{ events_json|safe }};
 var TODAY_STR = '{{ today_str }}';
 var CAN_MANAGE = {{ 'true' if has_perm('schedule_create','schedule_edit','schedule_assign','manage_schedule') else 'false' }};
+var CAN_DELETE = {{ 'true' if has_perm('schedule_edit','manage_schedule') else 'false' }};  // memes droits que la route de suppression
 var USER_NAMES = {{ user_names|tojson|safe }};
 var MONTHS = ['janvier','février','mars','avril','mai','juin','juillet','août','septembre','octobre','novembre','décembre'];
 var DOWS = ['Lundi','Mardi','Mercredi','Jeudi','Vendredi','Samedi','Dimanche'];
@@ -397,7 +398,7 @@ function openDay(iso, highlightId){
                 + '<a class="btn btn-sm btn-secondary" target="_blank" rel="noopener" href="' + gcalUrl(e) + '"><span class="ui-icon">calendar_month</span> Ajouter sur Google Calendar</a>'
                 + '<a class="btn btn-sm btn-secondary" href="/recap/' + e.id + '#checklist"><span class="ui-icon">description</span> Récap & checklist</a>'
                 + (CAN_MANAGE ? '<button class="btn btn-sm btn-secondary" onclick="closeModal(\'dayModal\');startEdit(' + e.id + ')"><span class="ui-icon">edit</span> Modifier</button>' : '')
-                + (CAN_MANAGE ? '<form method="POST" action="/schedule/' + e.id + '/delete" onsubmit="return confirm(\'Supprimer cet événement ? Cette action est irreversible.\')" style="margin:0;display:flex;justify-content:flex-end;flex:1"><button class="btn btn-sm btn-danger"><span class="ui-icon">delete</span> Supprimer</button></form>' : '')
+                + (CAN_DELETE ? '<form method="POST" action="/schedule/' + e.id + '/delete" onsubmit="return confirm(\'Supprimer cet événement ? Cette action est irreversible.\')" style="margin:0;display:flex;justify-content:flex-end;flex:1"><button class="btn btn-sm btn-danger"><span class="ui-icon">delete</span> Supprimer</button></form>' : '')
                 + '</div></div>';
         }).join('');
     }

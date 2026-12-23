@@ -910,6 +910,28 @@ r, sent = ask('emprunte 99 consoles puis préviens', lambda: _Resp(json.dumps({*
 c = client.post('/api/ai/agent/confirm', json={'token': r.get_json()['pending_action']['token']}).get_json()
 check(c['steps'][0]['ok'] is False and c['next'] == '', 'enchaînement: arrêté si une étape échoue')
 
+# ── 25septies. Suppression manuelle d'un événement lié à un emprunt et à un rappel ──
+from sqlalchemy import event as sa_event
+def _strict_fk(dbapi_conn, *_):
+    dbapi_conn.execute('PRAGMA foreign_keys=ON')  # SQLite se comporte alors comme PostgreSQL
+with A.app.app_context():
+    strict_engine = A.db.engine
+    evt = A.Event(title='À supprimer', event_date=A.today_tn(), end_date=A.today_tn()); A.db.session.add(evt); A.db.session.flush()
+    doomed = evt.id; uid = A.User.query.first().id
+    loan = A.Borrow(user_id=uid, equipment_id=rcf, quantity=1, expected_return_date=A.today_tn(), event_id=doomed, event_name=evt.title)
+    A.db.session.add_all([loan, A.EventReminder(event_id=doomed, type='j-1'), A.EventAssignment(event_id=doomed, user_id=uid),
+                          A.EventTask(event_id=doomed, title='Tâche')])
+    A.db.session.commit(); loan_id = loan.id
+    A.db.session.remove(); strict_engine.dispose(); sa_event.listen(strict_engine, 'connect', _strict_fk)
+r = client.post(f'/schedule/{doomed}/delete')
+with A.app.app_context():
+    loan = A.db.session.get(A.Borrow, loan_id)
+    check(r.status_code == 302 and A.db.session.get(A.Event, doomed) is None, 'événement avec emprunt et rappel: supprimé')
+    check(loan.event_id is None and loan.status == 'active' and loan.event_name == 'À supprimer', 'suppression: emprunt en cours conservé')
+    check(A.EventReminder.query.filter_by(event_id=doomed).count() == 0, 'suppression: rappels retirés')
+    A.db.session.remove(); sa_event.remove(strict_engine, 'connect', _strict_fk); strict_engine.dispose()
+check(client.post(f'/schedule/{doomed}/delete').status_code == 302, 'événement déjà supprimé: pas d’erreur')
+
 # ── 26. Route de diagnostic ──
 def health(c, *outcomes, reset=True):
     if reset:
