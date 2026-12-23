@@ -694,6 +694,10 @@ with A.app.test_request_context('/assistant'):
 check(len(full_prompt) < 5000, f'prompt complet avec 32 outils < 5000 caractères ({len(full_prompt)})')
 
 # ── 25. Garde-fous ──
+with A.app.app_context():
+    A.db.session.add(A.Equipment(name='Chaises pliantes', category_id=A.Category.query.first().id,
+                                 total_quantity=20, available_quantity=20))
+    A.db.session.commit()
 check(not A._agent_reply_claims_action_success('Le stock enregistré est de 20 chaises.', [], 'quel est le stock de chaises'),
       'question de stock: pas de correction de faux succès')
 check(A._agent_reply_claims_action_success("C'est fait.", [], 'ajoute 3 chaises'), 'action demandée: faux succès détecté')
@@ -712,6 +716,49 @@ check(A._agent_reply_is_unverified('Il reste 20 chaises en stock, je les ajoute 
       'question contenant un chiffre non vérifié: toujours corrigée')
 check(A._agent_reply_is_unverified('Aucun événement demain. Autre chose ?', [], 'quels événements demain ?'),
       'fausse absence suivie d’une question: toujours corrigée')
+
+# ── 25bis. Cas réels signalés : chiffres inventés, id oublié, staff ──
+fake_stock = "Voici le stock actuel des chaises :\n- 120 unités disponibles\n- 5 en réparation\n- 2 réservées"
+for question in ('quel est le stock de chaises', 'combien de chaises', 'et les chaises ?'):
+    r, sent = ask(question, lambda: _Resp(json.dumps({'reply': fake_stock})))
+    check('120' not in r.get_json()['reply'] and len(sent) == 2, f'« {question} »: chiffres inventés jamais affichés')
+r, sent = ask('combien de chaises', lambda: _Resp('{"reply":"Il y a 120 chaises."}'),
+              lambda: _Resp('{"tool":"search_equipment","params":{"query":"chaises"}}'), lambda: _Resp('{"reply":"Il y a 20 chaises."}'))
+check(r.get_json()['reply'] == 'Il y a 20 chaises.' and r.get_json()['steps'][0]['evidence_count'] > 0,
+      'après correction: base consultée puis vraie réponse affichée')
+r, sent = ask('combien de licornes', lambda: _Resp('{"tool":"search_equipment","params":{"query":"licorne"}}'),
+              lambda: _Resp('{"reply":"Il y a 12 licornes."}'))
+check('12' not in r.get_json()['reply'], 'recherche vide: chiffre inventé bloqué')
+r, sent = ask('combien de licornes', lambda: _Resp('{"tool":"search_equipment","params":{"query":"licorne"}}'),
+              lambda: _Resp('{"reply":"Aucun article « licorne » trouvé."}'))
+check('Aucun' in r.get_json()['reply'] and len(sent) == 2, 'recherche vide: « aucun » accepté')
+r, sent = ask('bonjour', lambda: _Resp('{"reply":"Bonjour ! Comment puis-je vous aider ?"}'))
+check(len(sent) == 1, 'salutation: aucune correction')
+with A.app.app_context():
+    cat = A.Category(name='Zébrures scéniques'); A.db.session.add(cat); A.db.session.flush()
+    A.db.session.add_all([A.Equipment(name=f'Projecteur LED {i}', category_id=cat.id, total_quantity=2, available_quantity=2)
+                          for i in range(30)])
+    chebe = A.Event(title='chebe', event_date=A.today_tn() + timedelta(days=1), end_date=A.today_tn() + timedelta(days=4))
+    blank = A.User(email='sans-nom@test.tn', full_name=' '); blank.set_password('x')
+    A.db.session.add_all([chebe, blank]); A.db.session.flush()
+    admin_id = A.User.query.filter_by(email='admin@imagine-events.com').first().id
+    A.db.session.add_all([A.EventAssignment(event_id=chebe.id, user_id=u, role='Technicien') for u in (admin_id, blank.id)])
+    A.db.session.commit(); chebe_id = chebe.id
+    found = A._tool_search_equipment({'query': 'zebrure'})
+    check(found['articles_trouves'] == 30 and found['totaux']['unites'] == 60 and len(found['items']) == 8,
+          'recherche: catégorie, accents, pluriel et totaux exacts')
+    check(A._tool_search_equipment({'query': 'chaise pliante'})['count'] >= 1, 'recherche: singulier trouve le pluriel')
+    staff = A._tool_get_event({'event_id': chebe_id})['event']
+    check(staff['staff_total'] == 2 and all(p['nom'].strip() for p in staff['staff']), 'staff: aucun nom vide (email en secours)')
+ask('quels événements demain ?', lambda: _Resp('{"tool":"get_schedule","params":{}}'), lambda: _Resp('{"reply":"« chebe » est prévu demain."}'))
+r, sent = ask('quels sont ses staff', lambda: _Resp('{"reply":"Peux-tu me préciser l\'ID de l\'événement ?"}'),
+              lambda: _Resp(json.dumps({'tool': 'get_event', 'params': {'event_id': chebe_id}})),
+              lambda: _Resp(json.dumps({'reply': '- Admin Imagine\n- sans-nom@test.tn\n-'})))
+last_user = [m['content'] for m in sent[0]['payload']['messages'] if m['role'] == 'user'][-1]
+check(f'événement {chebe_id} = chebe' in last_user, 'suivi: id de « chebe » rappelé à la question suivante')
+check(len(sent) == 3 and r.get_json()['reply'].endswith('sans-nom@test.tn'), 'suivi: demande d’ID refusée, staff lu, puce vide retirée')
+check(A._agent_asks_for_id("Firas, pour obtenir le staff, indique-moi l'ID exact de l'événement.")
+      and not A._agent_asks_for_id("L'événement 42 a pour staff : Firas."), 'demande d’ID reconnue')
 
 # ── 26. Route de diagnostic ──
 def health(c, *outcomes, reset=True):
