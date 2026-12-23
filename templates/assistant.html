@@ -199,7 +199,7 @@
     function addConfirmation(action) {
         if (!action || !action.token) return;
         var box = document.createElement('div'); box.className = 'ag-steps';
-        var detail = document.createElement('span'); detail.textContent = action.label + (action.details ? ': ' + action.details : ''); box.appendChild(detail);
+        var detail = document.createElement('span'); detail.textContent = action.label + (action.details ? ' : ' + action.details : '') + (action.suite ? ' — ensuite : ' + action.suite : ''); box.appendChild(detail);
         var yes = document.createElement('button'); yes.type = 'button'; yes.className = 'ag-chip'; yes.textContent = 'Confirmer ' + (action.label || 'cette action');
         var no = document.createElement('button'); no.type = 'button'; no.className = 'ag-chip'; no.textContent = 'Annuler';
         yes.onclick = async function () {
@@ -209,6 +209,7 @@
                 var ct = r.headers.get('content-type') || ''; var d = ct.includes('application/json') ? await r.json() : {};
                 if (!r.ok) throw new Error(d.error || (r.status === 401 ? 'Session expirée. Reconnectez-vous.' : 'Confirmation impossible.'));
                 box.remove(); addSteps(d.steps); addMsg('bot', d.reply || 'Action exécutée.');
+                if (d.next) send('Suite : ' + d.next);  // chaque étape garde sa propre confirmation
             } catch(e) { yes.disabled = false; addMsg('err', e.message || 'Erreur de confirmation.'); }
         };
         no.onclick = function () { box.remove(); };
