@@ -613,6 +613,10 @@ with patch('time.sleep') as slept:
 for exc in (socket.timeout('timed out'), urllib.error.URLError(socket.timeout('timed out'))):
     r, _ = ask('bonjour', exc)
     check(r.status_code == 504 and r.get_json()['code'] == 'ai_timeout' and r.get_json()['error'], 'timeout fournisseur -> 504')
+for exc in (urllib.error.URLError('Name or service not known'), ConnectionResetError('reset')):
+    r, _ = ask('bonjour', exc)
+    check(r.status_code == 502 and r.get_json()['code'] == 'ai_unreachable' and 'joindre' in r.get_json()['error'],
+          'panne réseau -> 502 + message dédié')
 r, _ = ask('bonjour', KeyError('choices'))
 check(r.status_code == 500 and r.get_json()['code'] == 'internal_error', 'exception inconnue -> 500')
 with patch.dict(os.environ, {'GROQ_API_KEY': ''}):
@@ -701,6 +705,13 @@ check(r.status_code == 200 and len(sent) == 2, 'question de stock: réponse acce
 r, sent = ask('ajoute un événement et liste le stock', _Resp(json.dumps({'reply': "C'est fait, événement créé."})))
 corrections = sum('RÈGLE NON RESPECTÉE' in m['content'] for m in sent[-1]['payload']['messages'])
 check(len(sent) == 2 and corrections == 1, f'une seule correction par requête ({len(sent)} appels)')
+
+r, sent = ask('crée un événement demain', _Resp(json.dumps({'reply': "À quelle heure commence l'événement ?"})))
+check(len(sent) == 1 and 'quelle heure' in r.get_json()['reply'], 'demande de précision: acceptée sans correction')
+check(A._agent_reply_is_unverified('Il reste 20 chaises en stock, je les ajoute ?', [], 'ajoute du stock'),
+      'question contenant un chiffre non vérifié: toujours corrigée')
+check(A._agent_reply_is_unverified('Aucun événement demain. Autre chose ?', [], 'quels événements demain ?'),
+      'fausse absence suivie d’une question: toujours corrigée')
 
 # ── 26. Route de diagnostic ──
 def health(c, *outcomes, reset=True):

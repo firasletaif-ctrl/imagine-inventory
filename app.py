@@ -3826,6 +3826,9 @@ def _ai_post(cfg, payload, timeout, tag='AGENT'):
         if isinstance(e, TimeoutError) or isinstance(getattr(e, 'reason', None), TimeoutError):
             status = 'timeout'
             raise TimeoutError('ai_timeout') from e
+        if isinstance(e, OSError):  # DNS, TLS, connexion refusée ou coupée
+            status = 'injoignable'
+            raise RuntimeError('ai_unreachable') from e
         raise
     finally:
         app.logger.info('[%s] appel n°%s status=%s durée=%dms%s', tag, number, status,
@@ -3842,6 +3845,8 @@ def _ai_error_info(exc):
                                        "Ajoutez GROQ_API_KEY dans les variables d'environnement de Render."), None
     if text == 'agent_ai_rate_limited':
         return 429, text, 'Trop de requêtes, réessayez dans quelques secondes.', None
+    if text == 'ai_unreachable':
+        return 502, text, 'Impossible de joindre le fournisseur IA (problème réseau). Réessayez dans un instant.', None
     status = getattr(exc, 'status', None) or getattr(exc, 'code', None)  # AIHTTPError / urllib HTTPError
     if not status:
         found = re.match(r'ai_http_(\d{3})\b', text)
@@ -5406,6 +5411,11 @@ def _agent_reply_is_unverified(reply, steps, question):
     q = (question or '').lower()
     if not _agent_has_word(q, _DATA_Q_KEYWORDS):
         return False
+    # Demande d'action incomplète : « À quelle heure ? » est une demande de précision,
+    # pas une donnée inventée. Un chiffre ou « aucun » reste une affirmation à vérifier.
+    if (_agent_has_word(q, _ACTION_INTENT_WORDS) and reply.strip().endswith('?')
+            and not re.search(r'\d', reply) and not _agent_has_word(reply, ('aucun', 'aucune'))):
+        return False
     # Outil pertinent requis : une lecture sans rapport (ex. stats) ne prouve pas
     # qu'une liste de matériel ou d'événements vient réellement de la base.
     groups = []
@@ -5449,7 +5459,6 @@ def _agent_reply_is_unverified(reply, steps, question):
         # mais pas une liste ou des faits concrets inventés.
         if any(term in reply.lower() for term in ('aucun', 'aucune', 'pas de ', 'rien de', 'introuvable')):
             return False
-    import re
     low = reply.lower()
     # Detect high-risk fabricated lists or collection claims after no relevant read.
     if reply.count('/equipment/') >= 3:
