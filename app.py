@@ -4439,6 +4439,7 @@ l'utilisateur — exactement les memes regles que le site lui-meme."""
 
 AGENT_MAX_TURNS = 6        # max d'appels d'outils par message utilisateur
 AGENT_MAX_HISTORY = 6      # 3 échanges texte max; réduit le coût sans couper les actions
+AGENT_MAX_BATCH = 10       # actions regroupées dans une même confirmation
 AGENT_HISTORY_CHARS = 600  # taille max d'un ancien message renvoyé au modèle
 AGENT_HEALTH_INTERVAL = 10 # secondes minimum entre deux tests de connexion IA
 AGENT_RATE_MAX = 10        # messages utilisateur max par fenetre
@@ -4531,6 +4532,67 @@ def _agent_norm(text):
     return ' '.join(w[:-1] if len(w) > 3 and w[-1] in 'sx' else w for w in re.split(r'[^a-z0-9]+', text) if w)
 
 
+# Mots sans accent ni pluriel, comme les produit _agent_norm.
+_LOOKUP_STOP = frozenset(
+    'quel quelle est sont les des une pour avec dan sur par que qui stock combien nombre quantite '
+    'disponible dispo disponibilite materiel inventaire article unite depot reste actuel actuellement '
+    'maintenant aujourd hui demain liste lister donne donner moi montre montrer affiche afficher voir '
+    'tout toute tou ton mon notre vo nou vou avon avez ont peux peut veux svp plait merci bonjour salut '
+    'cherche recherche trouve verifie consulte dit dire son ses besoin reference'.split())
+
+
+# Vocabulaire métier : le mot demandé -> termes cherchés dans le nom et la catégorie.
+_EQUIPMENT_FAMILIES = (
+    (('sono', 'sonorisation', 'son', 'audio', 'sound'),
+     ('sono', 'sonorisation', 'son', 'audio', 'enceinte', 'haut parleur', 'baffle', 'caisson', 'subwoofer', 'sub', 'ampli',
+      'amplificateur', 'micro', 'microphone', 'mixage', 'mixeur', 'mixette', 'mixer', 'platine', 'dj', 'line array', 'jbl', 'shure', 'sennheiser')),
+    (('lumiere', 'eclairage', 'light'),
+     ('lumiere', 'eclairage', 'light', 'lyre', 'projecteur', 'spot', 'par', 'barre led', 'stroboscope', 'laser', 'poursuite', 'dmx')),
+    (('video', 'affichage'),
+     ('video', 'affichage', 'ecran', 'tv', 'television', 'videoprojecteur', 'moniteur', 'mur led', 'hdmi')),
+    (('scene', 'podium', 'estrade'), ('scene', 'podium', 'estrade', 'praticable', 'truss', 'structure')),
+    (('mobilier', 'meuble'),
+     ('mobilier', 'meuble', 'chaise', 'table', 'canape', 'fauteuil', 'tabouret', 'pouf', 'banc', 'comptoir', 'mange debout')),
+    (('cable', 'cablage', 'connectique'),
+     ('cable', 'cablage', 'connectique', 'rallonge', 'multiprise', 'adaptateur', 'xlr')),
+)
+
+
+def _find_equipment(query, approx=True, names_only=False):
+    """Articles correspondant à la demande : (liste, approximatif). Tous les mots doivent
+    correspondre ; sinon, si approx, tolère les fautes de frappe et une partie des mots."""
+    rows = Equipment.query.order_by(Equipment.name).all()
+    words = [w for w in _agent_norm(query).split() if (len(w) > 1 or w.isdigit())]
+    # « son » est le possessif dans une phrase, mais la sono dans « son » ou « matériel son ».
+    words = [w for w in words if w not in _LOOKUP_STOP or w == 'son'] if not names_only else words
+    words = [w for w in words if w not in ('de', 'du', 'la', 'le', 'et', 'en', 'un', 'au', 'ou')]
+    if not words:
+        return rows, False
+    names = {e.id: ' ' + _agent_norm(f"{e.name} {e.category.name if e.category else ''}") + ' ' for e in rows}
+    texts = names if names_only else {
+        e.id: names[e.id] + _agent_norm(' '.join(filter(None, (e.reference, e.description, e.specifications, e.location)))) + ' '
+        for e in rows}
+    def hit(e, word):
+        text = texts[e.id]
+        if (word in text) if len(word) > 3 else (f' {word}' in text):
+            return True
+        return any(word in triggers and any(f' {term} ' in names[e.id] for term in terms)
+                   for triggers, terms in _EQUIPMENT_FAMILIES)
+    found = [e for e in rows if all(hit(e, w) for w in words)]
+    if found or not approx:
+        return found, False
+    import difflib
+    vocabulary = {w for text in names.values() for w in text.split() if len(w) > 3}
+    vocabulary |= {t for triggers, _ in _EQUIPMENT_FAMILIES for t in triggers if len(t) > 3}
+    fixed = []
+    for w in words:
+        close = [] if len(w) < 4 or any(hit(e, w) for e in rows) else difflib.get_close_matches(w, vocabulary, 1, 0.8)
+        fixed.append(close[0] if close else w)
+    scores = {e.id: sum(hit(e, w) for w in fixed) for e in rows}
+    best = max(scores.values(), default=0)
+    return ([e for e in rows if scores[e.id] == best], True) if best else ([], False)
+
+
 def _tool_search_equipment(p):
     q = str(p.get('query', '') or '').strip()[:80]
     try:
@@ -4538,17 +4600,11 @@ def _tool_search_equipment(p):
     except (TypeError, ValueError):
         limit = 8
     limit = max(1, min(limit, 100))  # 100 max : permet de TOUT lister avec les vraies donnees
-    words = [_agent_norm(w) for w in q.split()]
-    words = [w for w in words if len(w) > 2 or w.isdigit()] or words
-    def matches(e):
-        text = _agent_norm(' '.join(filter(None, (e.name, e.category.name if e.category else '', e.description,
-                                                  e.reference, e.specifications, e.location))))
-        return all(w in text for w in words)
-    found = [e for e in Equipment.query.order_by(Equipment.name).all() if matches(e)]
+    found, approx = _find_equipment(q)
     eqs = found[:limit]
     today = today_tn()
     # Totaux calculés ici : exacts même si la liste est ensuite raccourcie pour le modèle.
-    return {'ok': True, 'count': len(eqs), 'articles_trouves': len(found), 'totaux': {
+    result = {'ok': True, 'count': len(eqs), 'articles_trouves': len(found), 'totaux': {
         'unites': sum(e.total_quantity or 0 for e in found),
         'disponibles_aujourdhui': sum(availability_on_date(e, today) for e in found),
         'en_reparation': sum(e.in_repair or 0 for e in found)}, 'items': [{
@@ -4556,8 +4612,15 @@ def _tool_search_equipment(p):
         'category': e.category.name if e.category else '',
         'total': e.total_quantity or 0,
         'available_today': availability_on_date(e, today),
-        'in_repair': e.in_repair or 0, 'location': e.location or ''
+        **({'reference': e.reference} if e.reference else {}),
+        **({'in_repair': e.in_repair} if e.in_repair else {}),
+        **({'location': e.location} if e.location else {})
     } for e in eqs]}
+    if approx:
+        result['avertissement'] = 'Correspondance approximative : dis-le et propose ces articles, sans affirmer que ce sont les bons.'
+    if not found:
+        result['categories_existantes'] = [c.name for c in Category.query.order_by(Category.name).limit(30)]
+    return result
 
 
 def _tool_get_equipment(p):
@@ -5363,7 +5426,8 @@ AGENT_SYSTEM_PROMPT = """Tu es l'assistant IA d'Imagine Inventory, dépôt de ma
 Date du jour : {date_jour} (Tunisie). Utilisateur : {nom} (prénom : {prenom}), rôle « {role} ».
 
 PROTOCOLE — réponds UNIQUEMENT par un objet JSON :
-- outil : {{"tool": "nom", "params": {{...}}}} (un seul à la fois, écrit en texte, jamais en appel natif)
+- outil : {{"tool": "nom", "params": {{...}}}} (en texte, jamais en appel natif)
+- plusieurs actions demandées : TOUTES ensemble : {{"tools": [{{"tool": ..., "params": ...}}, ...]}}
 - réponse : {{"reply": "texte en français"}}
 
 OUTILS :
@@ -5387,7 +5451,7 @@ def _agent_system_prompt(tools):
     today = today_tn()
     jours = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche']
     full_name = (current_user.full_name or '').strip()[:80] or 'Utilisateur'
-    tools_block = '\n'.join(f"- {t['name']}({t['params']}) {t['description']}" for t in tools) \
+    tools_block = '\n'.join(f"{t['name']}({'' if t['params'] == 'aucun' else t['params']}) {t['description']}" for t in tools) \
         or "(aucun outil pour ce compte : réponds uniquement avec reply)"
     return AGENT_SYSTEM_PROMPT.format(
         date_jour=f"{jours[today.weekday()]} {today.strftime('%d/%m/%Y')}",
@@ -5404,12 +5468,23 @@ def _agent_parse(text):
     i, j = t.find('{'), t.rfind('}')
     if i == -1 or j <= i:
         return None
+    objs, pos, decoder = [], i, json.JSONDecoder()
     try:
-        obj = json.loads(t[i:j + 1])
-    except Exception:
-        return None
-    if not isinstance(obj, dict):
-        return None
+        while 0 <= pos <= j:  # le modèle écrit parfois plusieurs objets à la suite
+            obj, end = decoder.raw_decode(t, pos)
+            objs.append(obj)
+            pos = t.find('{', end)
+    except ValueError:
+        if not objs:
+            return None
+    obj = objs[0]
+    calls = obj.get('tools') if isinstance(obj.get('tools'), list) else objs if len(objs) > 1 else []
+    calls = [{'tool': str(c['tool']), 'params': c.get('params') if isinstance(c.get('params'), dict) else {}}
+             for c in calls if isinstance(c, dict) and c.get('tool')]
+    if len(calls) > 1:
+        return {'type': 'tools', 'calls': calls}
+    if calls:
+        return {'type': 'tool', **calls[0]}
     if 'tool' in obj:
         return {'type': 'tool', 'tool': str(obj.get('tool') or ''),
                 'params': obj.get('params') if isinstance(obj.get('params'), dict) else {}}
@@ -5639,15 +5714,6 @@ def _agent_is_announcement(reply):
         r"|\bje (?:re)?cherche\b|\bje (?:consulte|vérifie|regarde)\b", text, re.IGNORECASE))
 
 
-# Mots sans accent ni pluriel, comme les produit _agent_norm.
-_LOOKUP_STOP = frozenset(
-    'quel quelle est sont les des une pour avec dan sur par que qui stock combien nombre quantite '
-    'disponible dispo disponibilite materiel inventaire article unite depot reste actuel actuellement '
-    'maintenant aujourd hui demain liste lister donne donner moi montre montrer affiche afficher voir '
-    'tout toute tou ton mon notre vo nou vou avon avez ont peux peut veux svp plait merci bonjour salut '
-    'cherche recherche trouve verifie consulte dit dire combien'.split())
-
-
 def _agent_auto_lookup(message, refs):
     """Lecture que le SERVEUR lance quand le modèle répond sans consulter la base.
     Retourne (outil, paramètres), ou None si la question ne vise pas la base."""
@@ -5669,14 +5735,10 @@ def _agent_auto_lookup(message, refs):
         past = _agent_has_word(message, ('passé', 'passés', 'passe', 'dernier', 'derniers', 'eu lieu'))
         return 'get_schedule', _agent_schedule_params(message, {'period': 'past'} if past else {})
     words = [w for w in _agent_norm(message).split() if len(w) > 2 and w not in _LOOKUP_STOP]
-    known = set()
-    for e in Equipment.query.all():
-        known.update(_agent_norm(f"{e.name} {e.category.name if e.category else ''}").split())
-    matched = [w for w in words if w in known]
+    matched = [w for w in words[:12] if _find_equipment(w, approx=False, names_only=True)[0]]
     if matched:
-        for query in (' '.join(matched), matched[0]):
-            if _tool_search_equipment({'query': query})['count']:
-                return 'search_equipment', {'query': query, 'limit': 20}
+        query = ' '.join(matched)
+        return 'search_equipment', {'query': query, 'limit': 20}
     if _agent_has_word(message, ('stock', 'stocks', 'matériel', 'materiel', 'matériels', 'materiels', 'inventaire',
                                  'disponible', 'disponibles', 'dispo', 'article', 'articles', 'combien')):
         return 'search_equipment', {'query': ' '.join(words), 'limit': 20 if words else 100}
@@ -5687,14 +5749,16 @@ def _agent_plain_answer(tool, res):
     """Réponse écrite par le serveur à partir du résultat brut, si le modèle n'y arrive pas."""
     if tool == 'search_equipment':
         if not res['items']:
-            return 'Aucun article correspondant trouvé dans le dépôt.'
+            return ('Aucun article correspondant trouvé dans le dépôt.\nCatégories existantes : '
+                    + (', '.join(res['categories_existantes']) or 'aucune'))
         t = res['totaux']
         lines = [f"- {i['name']} : {i['available_today']} disponible(s) aujourd'hui sur {i['total']}"
-                 + (f", {i['in_repair']} en réparation" if i['in_repair'] else '') for i in res['items'][:20]]
+                 + (f", {i['in_repair']} en réparation" if i.get('in_repair') else '') for i in res['items'][:20]]
         hidden = res['articles_trouves'] - len(lines)
         if hidden > 0:
             lines.append(f'- … et {hidden} autre(s) article(s)')
-        return (f"**Total : {t['disponibles_aujourdhui']} disponible(s) aujourd'hui sur {t['unites']} unité(s)**, "
+        intro = 'Pas de correspondance exacte ; articles les plus proches :\n' if res.get('avertissement') else ''
+        return (intro + f"**Total : {t['disponibles_aujourdhui']} disponible(s) aujourd'hui sur {t['unites']} unité(s)**, "
                 f"{t['en_reparation']} en réparation\n" + '\n'.join(lines))
     if tool == 'get_schedule':
         if not res['items']:
@@ -5868,6 +5932,46 @@ def _agent_run(message, history):
         _agent_deadline.value = None
 
 
+def _agent_action_details(tool, params):
+    """Texte montré avant confirmation : noms et dates plutôt que des identifiants."""
+    if tool == 'create_borrow':
+        try:
+            eq = db.session.get(Equipment, int(params.get('equipment_id')))
+            pickup, ret = _agent_date(params.get('pickup_date'), today_tn()), _agent_date(params.get('return_date'))
+            evt = db.session.get(Event, int(params['event_id'])) if params.get('event_id') else None
+            if eq and ret:
+                return (f"{params.get('quantity', 1)} × {eq.name}, du {pickup.strftime('%d/%m/%Y')} au {ret.strftime('%d/%m/%Y')}"
+                        + (f' (pour « {evt.title} »)' if evt else ''))
+        except (TypeError, ValueError):
+            pass
+    return json.dumps(params, ensure_ascii=False)
+
+
+def _agent_pending_view(pending):
+    """Ce que la page affiche d'une action en attente (simple ou groupée)."""
+    calls = pending.get('batch') or [pending]
+    labels = {t['name']: t['label'] for t in _agent_tool_catalog()}
+    names = list(dict.fromkeys(labels.get(c['tool'], c['tool']) for c in calls))
+    label = names[0] if len(calls) == 1 else f"{len(calls)} actions ({', '.join(names)})"
+    details = ' ; '.join(_agent_action_details(c['tool'], c.get('params') or {}) for c in calls)
+    return {'token': pending['token'], 'tool': pending['tool'], 'label': label, 'details': details[:1500]}
+
+
+def _agent_propose(calls, tools, steps):
+    """Met une ou plusieurs écritures en attente d'UNE confirmation. Rien n'est exécuté ici."""
+    calls = [{'tool': c['tool'], 'params': c['params']} for c in calls]
+    if len(calls) > 1 and len(json.dumps(calls)) > 2200:  # la session est un cookie limité à 4 Ko
+        return {'reply': "Cette demande groupée est trop longue pour être confirmée en une fois. "
+                         "Rien n'a été modifié : demandez moins d'articles à la fois.", 'steps': steps}
+    pending = {'token': secrets.token_urlsafe(24), **calls[0], 'user_id': current_user.id}
+    if len(calls) > 1:
+        pending['batch'] = calls
+    session['agent_pending'] = pending
+    return {'reply': ('Cette action nécessite votre confirmation avant toute modification.' if len(calls) == 1 else
+                      f'Ces {len(calls)} actions nécessitent votre confirmation avant toute modification.'),
+            'steps': steps, 'pending_action': _agent_pending_view(pending)}
+
+
 def _agent_loop(message, history):
     """Boucle de l'agent : appels IA successifs jusqu'à une réponse finale
     (max AGENT_MAX_TURNS appels d'outils). Lève RuntimeError('not_configured')."""
@@ -5931,6 +6035,22 @@ def _agent_loop(message, history):
         if text == AI_TRUNCATED_MESSAGE:
             return {'reply': text, 'steps': steps}
         decision = _agent_parse(text)
+        if decision and decision['type'] == 'tools':
+            calls = decision['calls']
+            unknown = [c['tool'] for c in calls if not any(t['name'] == c['tool'] for t in tools)]
+            if unknown or len(calls) > AGENT_MAX_BATCH:
+                msgs.append({'role': 'user', 'content': (
+                    f"Erreur : outil '{unknown[0]}' inconnu ou non autorisé pour ce compte." if unknown
+                    else f"Erreur : outil 'tools' limité à {AGENT_MAX_BATCH} actions à la fois ; dis-le à l'utilisateur.")})
+                continue
+            reads = [c for c in calls if c['tool'] not in WRITE_TOOL_NAMES]
+            if not reads:
+                return _agent_propose(calls, tools, steps)
+            # Lectures d'abord : les écritures seront reproposées avec les vrais ids.
+            for c in reads[:5]:
+                run_tool(c['tool'], _agent_schedule_params(message, c['params']) if c['tool'] == 'get_schedule' else c['params'],
+                         json.dumps(c, ensure_ascii=False))
+            continue
         if decision and decision['type'] == 'tool':
             if not any(t['name'] == decision['tool'] for t in tools):
                 msgs.append({'role': 'user',
@@ -5938,13 +6058,7 @@ def _agent_loop(message, history):
                                         "Utilise uniquement la liste des outils, ou réponds directement avec reply."})
                 continue
             if decision['tool'] in WRITE_TOOL_NAMES:
-                token = secrets.token_urlsafe(24)
-                session['agent_pending'] = {'token': token, 'tool': decision['tool'],
-                                            'params': decision['params'], 'user_id': current_user.id}
-                return {'reply': 'Cette action nécessite votre confirmation avant toute modification.',
-                        'steps': steps, 'pending_action': {'token': token, 'tool': decision['tool'],
-                                                           'label': next(t['label'] for t in tools if t['name'] == decision['tool']),
-                                                           'details': json.dumps(decision['params'], ensure_ascii=False)[:1000]}}
+                return _agent_propose([decision], tools, steps)
             tool_params = decision['params']
             if decision['tool'] == 'get_schedule':
                 tool_params = _agent_schedule_params(message, tool_params)
@@ -6050,7 +6164,7 @@ def assistant_page():
                            ai_ready=ai_configured(), provider=ai_provider(),
                            first_name=(current_user.full_name or 'toi').split()[0],
                            history=_chat_history_for(current_user.id, CHAT_PAGE),
-                           pending_action=session.get('agent_pending') if (session.get('agent_pending') or {}).get('user_id') == current_user.id else None)
+                           pending_action=_agent_pending_view(session['agent_pending']) if (session.get('agent_pending') or {}).get('user_id') == current_user.id else None)
 
 
 @app.route('/api/ai/agent', methods=['POST'])
@@ -6162,15 +6276,23 @@ def api_agent_confirm():
         return jsonify({'error': 'Confirmation expirée ou invalide. Relancez la demande.'}), 400
     session.pop('agent_pending', None)
     allowed = WRITE_TOOL_NAMES
-    if pending.get('tool') not in allowed:
+    calls = pending.get('batch') or [pending]
+    if any(c.get('tool') not in allowed for c in calls):
         return jsonify({'error': 'Action non autorisée.'}), 400
-    result, label = _agent_exec(pending['tool'], pending.get('params') or {})
-    step = {'tool': pending['tool'], 'label': label, 'ok': bool(result.get('ok'))}
-    _chat_save(current_user.id, 'tool', json.dumps(step, ensure_ascii=False), cap=1000)
-    reply = result.get('message') or result.get('msg') or result.get('error') or 'Action traitée.'
+    steps, lines = [], []
+    for call in calls:
+        details = _agent_action_details(call['tool'], call.get('params') or {}) if len(calls) > 1 else ''
+        result, label = _agent_exec(call['tool'], call.get('params') or {})
+        step = {'tool': call['tool'], 'label': label, 'ok': bool(result.get('ok'))}
+        steps.append(step)
+        _chat_save(current_user.id, 'tool', json.dumps(step, ensure_ascii=False), cap=1000)
+        text = result.get('message') or result.get('msg') or result.get('error') or 'Action traitée.'
+        lines.append(text if len(calls) == 1 else f'- {text}' if step['ok'] else f'- **ÉCHEC** : {details} — {text}')
+    done = sum(s['ok'] for s in steps)
+    reply = lines[0] if len(calls) == 1 else f'{done} action(s) réussie(s) sur {len(calls)} :\n' + '\n'.join(lines)
     _chat_save(current_user.id, 'assistant', reply, cap=CHAT_MAX_ASSISTANT)
     return jsonify({'reply': reply,
-                    'steps': [step]})
+                    'steps': steps})
 
 
 # ═══════════ N E W :  N O T I F I C A T I O N S ═══════════

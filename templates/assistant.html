@@ -327,7 +327,7 @@
     });
 
     renderAll();
-    if (pendingAction && pendingAction.token) addConfirmation({token:pendingAction.token, label:pendingAction.tool, details:JSON.stringify(pendingAction.params || {})});
+    if (pendingAction && pendingAction.token) addConfirmation(pendingAction);
     input.focus();
 })();
 </script>

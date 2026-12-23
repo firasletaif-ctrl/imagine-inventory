@@ -813,6 +813,47 @@ with A.app.app_context():
 r, sent = ask('bonjour', rejected(json.dumps({'name': 'drop_database', 'arguments': {}})), lambda: _Resp('{"reply":"ok"}'))
 check(r.get_json()['steps'] == [] and 'inconnu ou non autorisé' in sent[1]['payload']['messages'][-1]['content'], 'appel natif inconnu: refusé')
 
+# ── 25quinquies. Vocabulaire métier et emprunts groupés ──
+with A.app.app_context():
+    divers = A.Category(name='Divers'); A.db.session.add(divers); A.db.session.flush()
+    A.db.session.add_all([A.Equipment(name=n, category_id=divers.id, total_quantity=q, available_quantity=q, description=d)
+                          for n, q, d in (('Enceinte RCF', 6, ''), ('Console de mixage Yamaha', 1, ''), ('Pouf Zeta', 4, 'housse microfibre'))])
+    A.db.session.commit()
+    def names(q): return [i['name'] for i in A._tool_search_equipment({'query': q, 'limit': 100})['items']]
+    for q in ('sono', 'matériel de sono', 'mon matériel de sonorisation', 'son', 'audio'):
+        n = names(q)
+        check({'Enceinte RCF', 'Console de mixage Yamaha'} <= set(n) and 'Pouf Zeta' not in n and 'Chaises pliantes' not in n,
+              f'recherche « {q} »: tout le matériel de sono, rien d’autre')
+    typo = A._tool_search_equipment({'query': 'encinte rfc'})
+    check('Enceinte RCF' in [i['name'] for i in typo['items']] and 'avertissement' in typo, 'faute de frappe: proposition signalée comme approximative')
+    none = A._tool_search_equipment({'query': 'licorne'})
+    check(none['count'] == 0 and none['categories_existantes'], 'rien trouvé: catégories existantes proposées')
+    rcf, yam = (A.Equipment.query.filter_by(name=n).first().id for n in ('Enceinte RCF', 'Console de mixage Yamaha'))
+    back = (A.today_tn() + timedelta(days=2)).isoformat()
+    before = A.Borrow.query.count()
+r, sent = ask('mon matériel de sono ?', lambda: _Resp('{"reply":"Recherche en cours…"}'))
+check('Enceinte RCF' in r.get_json()['reply'], 'sono: le serveur affiche les vrais articles')
+def borrow(eid, qty): return {'tool': 'create_borrow', 'params': {'equipment_id': eid, 'quantity': qty, 'return_date': back}}
+for label, text in (('liste tools', json.dumps({'tools': [borrow(rcf, 2), borrow(yam, 1)]})),
+                    ('objets à la suite', json.dumps(borrow(rcf, 2)) + '\n' + json.dumps(borrow(yam, 1)))):
+    r, sent = ask('emprunte 2 enceintes RCF et la console Yamaha', lambda: _Resp(text))
+    act = r.get_json()['pending_action']
+    check('2 × Enceinte RCF' in act['details'] and '1 × Console de mixage Yamaha' in act['details'], f'{label}: les 2 références dans une seule confirmation')
+with A.app.app_context(): check(A.Borrow.query.count() == before, 'emprunt groupé: rien avant confirmation')
+check('Enceinte RCF' in client.get('/assistant').get_data(as_text=True), 'emprunt groupé: toujours visible après rechargement')
+c = client.post('/api/ai/agent/confirm', json={'token': act['token']}).get_json()
+with A.app.app_context(): check(A.Borrow.query.count() == before + 2 and [s['ok'] for s in c['steps']] == [True, True], 'emprunt groupé: 2 emprunts créés')
+check(client.post('/api/ai/agent/confirm', json={'token': act['token']}).status_code == 400, 'emprunt groupé: jeton à usage unique')
+r, sent = ask('emprunte 1 enceinte et 1 console', lambda: _Resp(json.dumps({'tools': [borrow(rcf, 1), borrow(yam, 1)]})))
+c = client.post('/api/ai/agent/confirm', json={'token': r.get_json()['pending_action']['token']}).get_json()
+check('1 action(s) réussie(s) sur 2' in c['reply'] and 'ÉCHEC' in c['reply'] and 'Stock insuffisant' in c['reply'], 'emprunt groupé: échec partiel dit clairement')
+r, sent = ask('emprunte une enceinte et une console', lambda: _Resp(json.dumps({'tools': [
+    {'tool': 'search_equipment', 'params': {'query': 'enceinte'}}, {'tool': 'search_equipment', 'params': {'query': 'console'}}]})),
+    lambda: _Resp('{"reply":"Quelle date de retour ?"}'))
+check(len(r.get_json()['steps']) == 2 and len(sent) == 2, 'deux recherches en un seul appel IA')
+r, sent = ask('emprunte et pirate', lambda: _Resp(json.dumps({'tools': [borrow(rcf, 1), {'tool': 'drop_all', 'params': {}}]})), lambda: _Resp('{"reply":"Impossible."}'))
+check('pending_action' not in r.get_json(), 'groupe contenant un outil inconnu: refusé en entier')
+
 # ── 26. Route de diagnostic ──
 def health(c, *outcomes, reset=True):
     if reset:
