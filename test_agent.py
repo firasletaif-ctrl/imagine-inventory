@@ -1,6 +1,10 @@
 """Tests de l'assistant IA intégré (boucle d'outils simulée — pas d'appel réseau)."""
-import os, json, sys
+import os, json, sys, tempfile
 os.environ['FLASK_DEBUG'] = '1'
+# Base jetable : tests rejouables, et jamais exécutés contre la vraie base.
+_tmp_db = tempfile.TemporaryDirectory()
+os.environ['DATABASE_URL'] = 'sqlite:///' + os.path.join(_tmp_db.name, 'test.db')
+os.environ.pop('OPENAI_API_KEY', None)
 os.environ['GROQ_API_KEY'] = 'test-key-fake'
 
 import app as A
@@ -538,5 +542,207 @@ confirmed = client.post('/api/ai/agent/confirm', json={'token': d['pending_actio
 with A.app.app_context():
     check(confirmed.status_code == 200 and A.Equipment.query.filter_by(name='Equipment Confirm Gate').first() is not None,
           'nouveau write-tool exécuté après confirmation')
+
+# ── 22. Erreurs IA : mapping HTTP complet, à travers la vraie route et un urlopen simulé ──
+import io, logging, socket, time
+FAKE_KEY = os.environ['GROQ_API_KEY']
+A._ai_chat_messages = _REAL_AI_CHAT_MESSAGES
+log_stream = io.StringIO()
+log_handler = logging.StreamHandler(log_stream)
+A.app.logger.addHandler(log_handler)
+
+class _Resp:
+    status = 200
+    def __init__(self, content, finish='stop'):
+        self.body = json.dumps({'choices': [{'message': {'content': content}, 'finish_reason': finish}],
+                                'usage': {'prompt_tokens': 11, 'completion_tokens': 7}}).encode()
+    def __enter__(self): return self
+    def __exit__(self, *a): pass
+    def read(self): return self.body
+
+def http_error(code, body='{}', headers=None):
+    return urllib.error.HTTPError('https://api.groq.com', code, 'err', headers or {}, io.BytesIO(body.encode()))
+
+def provider(*outcomes):
+    """urlopen simulé : joue chaque résultat dans l'ordre, puis répète le dernier."""
+    sent = []
+    def _open(req, timeout):
+        sent.append({'payload': json.loads(req.data), 'timeout': timeout})
+        out = outcomes[min(len(sent), len(outcomes)) - 1]
+        if callable(out): out = out()
+        if isinstance(out, BaseException): raise out
+        return out
+    return _open, sent
+
+def ask(message, *outcomes):
+    A._agent_rate.clear(); A._agent_ai_calls.clear()
+    _open, sent = provider(*outcomes)
+    with patch('urllib.request.urlopen', _open):
+        return client.post('/api/ai/agent', json={'message': message}), sent
+
+leak = json.dumps({'error': {'message': f'Incorrect API key provided: {FAKE_KEY} or gsk_abc***wxyz'}})
+for code, want, needle in ((401, 502, 'Clé API IA invalide'), (403, 502, 'Clé API IA invalide'),
+                           (404, 502, 'GROQ_MODEL'), (413, 502, 'trop volumineuse'),
+                           (400, 502, 'refusée par le fournisseur'), (500, 502, 'temporairement indisponible'),
+                           (503, 502, 'temporairement indisponible')):
+    r, sent = ask('bonjour', lambda code=code: http_error(code, leak))
+    d = r.get_json()
+    check(r.status_code == want and needle in d['error'] and d['ok'] is False and d['code'] == f'ai_http_{code}',
+          f'erreur fournisseur {code} -> {want} + message clair')
+    check(len(sent) == 1, f'erreur {code}: aucun retry')
+    check(FAKE_KEY not in r.get_data(as_text=True) and 'gsk_abc' not in r.get_data(as_text=True),
+          f'erreur {code}: aucune clé dans la réponse')
+check(FAKE_KEY not in log_stream.getvalue() and 'gsk_abc' not in log_stream.getvalue(), 'aucune clé dans les logs')
+
+r, sent = ask('bonjour', lambda: http_error(429, headers={'Retry-After': '42'}))
+check(r.status_code == 429 and '42 s' in r.get_json()['error'] and r.headers.get('Retry-After') == '42' and len(sent) == 1,
+      '429 Retry-After long: pas de retry, durée transmise')
+r, sent = ask('bonjour', lambda: http_error(429))
+check(r.status_code == 429 and r.get_json()['error'] and 'Retry-After' not in r.headers and len(sent) == 1,
+      '429 sans Retry-After: pas de retry')
+with patch('time.sleep') as slept:
+    r, sent = ask('bonjour', lambda: http_error(429, headers={'retry-after': '3'}), lambda: _Resp('{"reply":"ok"}'))
+    check(r.status_code == 200 and len(sent) == 2 and slept.call_args[0][0] == 3, '429 court: attend Retry-After puis réussit')
+    r, sent = ask('bonjour', lambda: http_error(429, headers={'Retry-After': '3'}))
+    check(r.status_code == 429 and len(sent) == 2, '429 répété: un seul retry')
+    slept.reset_mock()
+    with patch.dict(os.environ, {'AGENT_DEADLINE_SECONDS': '3'}):
+        r, sent = ask('bonjour', lambda: http_error(429, headers={'Retry-After': '3'}))
+    check(r.status_code == 429 and len(sent) == 1 and not slept.called, '429: pas de retry si la deadline ne le permet pas')
+
+for exc in (socket.timeout('timed out'), urllib.error.URLError(socket.timeout('timed out'))):
+    r, _ = ask('bonjour', exc)
+    check(r.status_code == 504 and r.get_json()['code'] == 'ai_timeout' and r.get_json()['error'], 'timeout fournisseur -> 504')
+r, _ = ask('bonjour', KeyError('choices'))
+check(r.status_code == 500 and r.get_json()['code'] == 'internal_error', 'exception inconnue -> 500')
+with patch.dict(os.environ, {'GROQ_API_KEY': ''}):
+    r, _ = ask('bonjour', _Resp('{}'))
+check(r.status_code == 503 and r.get_json()['code'] == 'not_configured' and r.get_json()['error'], 'not_configured -> 503')
+with A.app.test_request_context('/'):
+    resp, status = A._agent_error_response(RuntimeError('agent_ai_rate_limited'))
+check(status == 429 and resp.get_json()['error'], 'limite interne -> 429')
+with patch.dict(os.environ, {'GROQ_API_KEY': 'gsk_abc\ndef'}):
+    log_stream.truncate(0); log_stream.seek(0)
+    r, sent = ask('bonjour', _Resp('{}'))
+check(r.status_code == 502 and not sent and 'gsk_abc' not in log_stream.getvalue(), 'clé mal formée: refusée sans fuite dans les logs')
+
+# ── 23. Payload, deadline, réponse tronquée, journalisation ──
+log_stream.truncate(0); log_stream.seek(0)
+r, sent = ask('bonjour', _Resp('{"reply":"ok"}'))
+check(sent[0]['payload'].get('max_tokens') == 1500, 'max_tokens=1500 dans le payload')
+check(sent[0]['payload'].get('reasoning_effort') == 'low', 'reasoning_effort conservé')
+check('appel n°1 status=200' in log_stream.getvalue() and 'prompt_tokens=11 completion_tokens=7' in log_stream.getvalue(),
+      'appel IA journalisé avec tokens')
+with patch.dict(os.environ, {'AGENT_MAX_TOKENS': '900', 'AGENT_DEADLINE_SECONDS': '5'}):
+    r, sent = ask('bonjour', _Resp('{"reply":"ok"}'))
+check(sent[0]['payload']['max_tokens'] == 900, 'AGENT_MAX_TOKENS respecté')
+check(0 < sent[0]['timeout'] <= 5, 'timeout HTTP borné par la deadline')
+check(A._agent_deadline.value is None, 'deadline remise à None après une réussite')
+ask('bonjour', http_error(500))
+check(A._agent_deadline.value is None, 'deadline remise à None après une erreur')
+with A.app.test_request_context('/api/ai/agent'):
+    A._agent_deadline.value = time.monotonic() - 1
+    try:
+        A._ai_chat_messages([{'role': 'user', 'content': 'x'}]); expired = False
+    except TimeoutError:
+        expired = True
+    finally:
+        A._agent_deadline.value = None
+check(expired, 'deadline dépassée -> TimeoutError sans appel réseau')
+for content in ('', '{"reply":"début de rép'):
+    r, sent = ask('quel est le stock de chaises', _Resp(content, 'length'))
+    check(r.status_code == 200 and 'tronquée' in r.get_json()['reply'] and len(sent) == 1,
+          'finish_reason=length: message explicite, ni vide ni JSON coupé')
+
+# ── 24. Budget de contexte ──
+def est(ms): return sum((len(m.get('content') or '') + len(json.dumps(m.get('tool_calls') or ''))) // 4 for m in ms)
+def native(i, size=3000):
+    return [{'role': 'assistant', 'content': None, 'tool_calls': [{'id': f'c{i}', 'type': 'function',
+             'function': {'name': 'get_schedule', 'arguments': '{}'}}]},
+            {'role': 'tool', 'tool_call_id': f'c{i}', 'content': 'r' * size}]
+def by_protocol(i, size=3000):
+    return [{'role': 'assistant', 'content': json.dumps({'tool': 'get_event', 'params': {'event_id': i}})},
+            {'role': 'user', 'content': f"RÉSULTAT DE L'OUTIL get_event :\n<donnees_outil>{'r' * size}</donnees_outil>\n\nPoursuis"}]
+for label, pair in (('tool_calls natifs', native), ('protocole JSON', by_protocol)):
+    big = [{'role': 'system', 'content': 'S' * 1000}, {'role': 'user', 'content': 'vieux'}] + pair(0) \
+        + [{'role': 'assistant', 'content': 'vieille réponse'}, {'role': 'user', 'content': 'MA QUESTION'}]
+    for i in range(1, 7): big += pair(i)
+    snapshot = json.dumps(big)
+    for budget in (4000, 1000):
+        out = A._agent_trim_to_budget(big, budget)
+        check(out[0] == big[0] and any(m['content'] == 'MA QUESTION' for m in out), f'{label}/{budget}: système + dernière question conservés')
+        check(est(out) <= budget, f'{label}/{budget}: budget respecté ({est(out)})')
+        check(not any(m['content'] == 'vieux' for m in out), f'{label}/{budget}: ancien échange retiré en premier')
+        rest = out[2:]
+        check(rest and len(rest) % 2 == 0 and all(
+            a['role'] == 'assistant' and (b.get('tool_call_id') == a['tool_calls'][0]['id'] if pair is native
+                                          else b['content'].startswith('RÉSULTAT') and '</donnees_outil>' in b['content'])
+            for a, b in zip(rest[::2], rest[1::2])), f'{label}/{budget}: paires appel/résultat intactes')
+    check(json.dumps(big) == snapshot, f'{label}: messages d’origine non modifiés')
+small = [{'role': 'system', 'content': 's'}, {'role': 'user', 'content': 'q'}]
+check(A._agent_trim_to_budget(small, 4000) == small, 'sous le budget: rien ne change')
+compact = A._agent_compact_result({'ok': True, 'count': 80, 'items': [{'id': i, 'name': f'Article {i}'} for i in range(80)]})
+check(len(compact) <= 1500 and len(json.loads(compact)['items']) > 5 and json.loads(compact)['truncated'],
+      'longue liste raccourcie au lieu d’être entièrement perdue')
+with A.app.test_request_context('/assistant'):
+    login_user(A.User.query.filter_by(email='admin@imagine-events.com').first())
+    full_prompt = A._agent_system_prompt(A._agent_tool_catalog())
+check(len(full_prompt) < 5000, f'prompt complet avec 32 outils < 5000 caractères ({len(full_prompt)})')
+
+# ── 25. Garde-fous ──
+check(not A._agent_reply_claims_action_success('Le stock enregistré est de 20 chaises.', [], 'quel est le stock de chaises'),
+      'question de stock: pas de correction de faux succès')
+check(A._agent_reply_claims_action_success("C'est fait.", [], 'ajoute 3 chaises'), 'action demandée: faux succès détecté')
+check(not A._agent_has_word('quelle liste cette semaine, tu passes combien', A._DATA_Q_KEYWORDS), 'mots courants: aucun déclenchement')
+check(not A._agent_has_word('un stockage', ('stock',)) and A._agent_has_word('le STOCK ?', ('stock',)), 'mots entiers uniquement')
+r, sent = ask('quel est le stock de chaises', _Resp('{"tool":"search_equipment","params":{"query":"chaise"}}'),
+              _Resp('{"reply":"Le stock enregistré est de 20 chaises."}'))
+check(r.status_code == 200 and len(sent) == 2, 'question de stock: réponse acceptée sans correction')
+r, sent = ask('ajoute un événement et liste le stock', _Resp(json.dumps({'reply': "C'est fait, événement créé."})))
+corrections = sum('RÈGLE NON RESPECTÉE' in m['content'] for m in sent[-1]['payload']['messages'])
+check(len(sent) == 2 and corrections == 1, f'une seule correction par requête ({len(sent)} appels)')
+
+# ── 26. Route de diagnostic ──
+def health(c, *outcomes, reset=True):
+    if reset:
+        with A.app.app_context():
+            A.AppSetting.query.filter_by(key='agent_health_last').delete(); A.db.session.commit()
+    _open, sent = provider(*outcomes)
+    with patch('urllib.request.urlopen', _open):
+        return c.get('/api/ai/agent/health'), sent
+r, sent = health(client, _Resp('pong'))
+d = r.get_json()
+check(r.status_code == 200 and set(d) == {'ok', 'provider', 'model', 'http_status', 'latency_ms', 'error'}, 'health admin: JSON attendu')
+check(d['ok'] is True and d['provider'] == 'groq' and d['http_status'] == 200 and d['error'] is None and isinstance(d['latency_ms'], int),
+      'health admin: valeurs attendues')
+ping = sent[0]['payload']
+check(ping['messages'] == [{'role': 'user', 'content': 'ping'}] and ping['max_tokens'] <= 50 and 'tools' not in ping, 'health: appel minimal')
+r, sent = health(client, _Resp('pong'), reset=False)
+check(r.status_code == 429 and not sent and r.get_json()['error'], 'health: 2e appel immédiat refusé, fournisseur non sollicité')
+r, _ = health(client, http_error(401, leak))
+d = r.get_json()
+check(d['ok'] is False and d['http_status'] == 401 and 'Clé API' in d['error'] and FAKE_KEY not in r.get_data(as_text=True),
+      'health: erreur 401 claire, sans clé')
+check('Tester la connexion IA' in client.get('/assistant').get_data(as_text=True), 'bouton visible pour un admin')
+staff_client = A.app.test_client()
+staff_client.post('/login', data={'email': 'staff@imagine-events.com', 'password': 'staff123'})
+r, sent = health(staff_client, _Resp('pong'))
+check(r.status_code == 403 and not sent, 'health staff: 403')
+check('Tester la connexion IA' not in staff_client.get('/assistant').get_data(as_text=True), 'bouton masqué pour le staff')
+
+# ── 27. Récapitulatif IA : message précis ──
+with A.app.app_context():
+    evid = A.Event.query.first().id
+A.app.logger.removeHandler(log_handler); log_stream = io.StringIO()
+log_handler = logging.StreamHandler(log_stream); A.app.logger.addHandler(log_handler)
+_open, _ = provider(lambda: http_error(413))
+with patch('urllib.request.urlopen', _open):
+    r = client.post(f'/recap/{evid}/ai')
+check(r.status_code == 200 and 'Requête trop volumineuse' in r.get_data(as_text=True), 'recap: message issu du mapping commun')
+check('[AI RECAP] erreur: ai_http_413' in log_stream.getvalue(), 'recap: erreur précise journalisée')
+_open, _ = provider(_Resp('SYNTHESE TEST RECAP'))
+with patch('urllib.request.urlopen', _open):
+    r = client.post(f'/recap/{evid}/ai')
+check('SYNTHESE TEST RECAP' in r.get_data(as_text=True), 'recap: génération réussie toujours affichée')
 
 print(f'\n🎉 TOUS LES TESTS PASSENT ({ok} vérifications)')
