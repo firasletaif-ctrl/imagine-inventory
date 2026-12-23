@@ -121,7 +121,7 @@ with A.app.app_context():
     eq = A.Equipment.query.filter(A.Equipment.available_quantity > 0).first()
 check(eq is not None, 'un matériel disponible en base')
 from datetime import date, timedelta
-ret = (date(2026, 12, 21) + timedelta(days=5)).isoformat()
+ret = (A.today_tn() + timedelta(days=5)).isoformat()  # jamais une date fixe : elle finirait dans le passé
 btool_calls = []
 def fake_chat2(messages, temperature=0.2):
     btool_calls.append(messages)
@@ -450,7 +450,7 @@ check(not A._agent_reply_is_unverified('1. Enceinte A\n2. Enceinte B\n3. Enceint
       'anti-hallucination: recherche matériel est une preuve pertinente')
 
 # Le jour relatif est résolu côté serveur et une réponse « aucun événement » est rejetée si le tool a des lignes.
-from datetime import timedelta
+from datetime import datetime, timedelta
 with A.app.app_context():
     tomorrow = A.today_tn() + timedelta(days=1)
     evt_tomorrow = A.Event(title='Evenement Demain AntiFaux', event_date=tomorrow,
@@ -931,6 +931,80 @@ with A.app.app_context():
     check(A.EventReminder.query.filter_by(event_id=doomed).count() == 0, 'suppression: rappels retirés')
     A.db.session.remove(); sa_event.remove(strict_engine, 'connect', _strict_fk); strict_engine.dispose()
 check(client.post(f'/schedule/{doomed}/delete').status_code == 302, 'événement déjà supprimé: pas d’erreur')
+
+# ── 25octies. Anticipation : alertes, conseils, solutions de rechange ──
+with A.app.app_context():
+    today = A.today_tn(); D = lambda n: today + timedelta(days=n)
+    cat = A.Category(name='Rayon anticipation'); A.db.session.add(cat); A.db.session.flush()
+    def item(name, total, **kw):
+        e = A.Equipment(name=name, reference=name, total_quantity=total, available_quantity=total, category_id=cat.id, **kw)
+        A.db.session.add(e); A.db.session.flush(); return e
+    def loan(e, q, a, b, **kw):
+        A.db.session.add(A.Borrow(user_id=uid, equipment_id=e.id, quantity=q, pickup_date=D(a), expected_return_date=D(b), **{'status': 'active', **kw}))
+    clash, blocked, fine, late_ok = item('Vega Surréservé', 4), item('Vega Bloqué', 2), item('Vega Tranquille', 5), item('Vega Retard', 9)
+    full, spare, busy_item = item('Vega Plein', 2), item('Vega Libre', 6), item('Vega Saturé', 1)
+    loan(clash, 3, 2, 4); loan(clash, 3, 3, 5)
+    loan(blocked, 1, -5, -2); loan(blocked, 2, 6, 7)
+    loan(fine, 2, 1, 3); loan(fine, 3, 5, 6)
+    loan(late_ok, 1, -9, -4); loan(full, 2, 0, 3)
+    loan(busy_item, 1, -40, -30, status='returned', actual_return_date=datetime.combine(D(-30), datetime.min.time()))
+    def happening(title, a, b, **kw):
+        e = A.Event(title=title, event_date=D(a), end_date=D(b), **{'start_time': '10:00', 'end_time': '12:00', 'location': 'Tunis', **kw}); A.db.session.add(e); A.db.session.flush(); return e
+    empty = happening('Soirée Vide', 2, 2); far = happening('Soirée Lointaine', 40, 40); off = happening('Soirée Annulée', 2, 2, status='cancelled')
+    one, two, three = happening('Double Un', 9, 9), happening('Double Deux', 9, 9, start_time='11:00', end_time='15:00'), happening('Double Après', 9, 9, start_time='15:00', end_time='18:00')
+    who = A.User(email='double@x.tn', full_name='Dora Double', password_hash='x'); A.db.session.add(who); A.db.session.flush()
+    A.db.session.add_all([A.EventAssignment(event_id=e.id, user_id=who.id) for e in (one, two, three)]); A.db.session.commit()
+    watch = A._depot_watch(); texts = [a['texte'] for a in watch]
+    def alert(word): return [a for a in watch if word in a['texte']]
+    check(alert('Vega Surréservé')[0]['niveau'] == 'urgent' and '6 unité(s)' in alert('Vega Surréservé')[0]['texte'] and D(3).strftime('%d/%m') in alert('Vega Surréservé')[0]['texte'], 'alerte: surréservation au bon jour')
+    check(alert('Vega Bloqué')[0]['niveau'] == 'urgent' and D(6).strftime('%d/%m') in alert('Vega Bloqué')[0]['texte'], 'alerte: retard qui bloque une réservation')
+    check(alert('Vega Retard')[0]['niveau'] == 'attention' and '4 jour(s)' in alert('Vega Retard')[0]['texte'], 'alerte: simple retard')
+    check(not alert('Vega Tranquille'), 'alerte: pas de faux positif sur des réservations compatibles')
+    check('aucun staff' in alert('Soirée Vide')[0]['texte'] and not alert('Soirée Lointaine') and not alert('Soirée Annulée'), 'alerte: événement proche mal préparé seulement')
+    dora = alert('Dora Double')
+    check(len(dora) == 1 and 'Double Un' in dora[0]['texte'] and 'Double Deux' in dora[0]['texte'], 'alerte: staff sur deux événements en même temps')
+    check([a['niveau'] for a in watch] == sorted((a['niveau'] for a in watch), reverse=True), 'alertes: urgentes d’abord')
+    tips = A._depot_insights()
+    check(any('Vega Saturé : 11 jour(s)' in x for x in tips['stock_epuise_souvent']) and not any('Tranquille' in x for x in tips['stock_epuise_souvent']), 'conseil achat: calculé sur l’usage réel')
+    res = A._tool_check_availability({'equipment_id': full.id, 'start_date': D(1).isoformat(), 'end_date': D(2).isoformat()})
+    check(res['min_available'] == 0 and res['possible_a_partir_du'] == D(4).strftime('%d/%m/%Y') and any(o['name'] == 'Vega Libre' for o in res['alternatives_meme_categorie']), 'stock épuisé: alternatives et prochaine date')
+    ids = (full.id, empty.id)
+r, sent = ask('emprunte 2 Vega Plein', lambda: _Resp(json.dumps({'tool': 'create_borrow', 'params': {'equipment_id': ids[0], 'quantity': 2, 'return_date': back}})))
+c = client.post('/api/ai/agent/confirm', json={'token': r.get_json()['pending_action']['token']}).get_json()
+check('Stock insuffisant' in c['reply'] and 'Vega' in c['reply'].split('Libre aux mêmes dates')[1], 'emprunt refusé: solution de rechange proposée')
+r, sent = ask('quelles sont les priorités du dépôt ?', lambda: _Resp('{"reply":"Tout va bien, 3 alertes."}'), lambda: _Resp('{"reply":""}'))
+d = r.get_json()
+check(d['steps'][0]['tool'] == 'get_stats' and 'Vega Surréservé' in d['reply'], 'priorités: alertes affichées même si le modèle échoue')
+r = client.get('/api/ai/agent/brief'); d = r.get_json()
+check(r.status_code == 200 and d['total'] == len(watch) and len(d['alertes']) == min(8, len(watch)), 'encart: alertes sans appel IA')
+check(A.app.test_client().get('/api/ai/agent/brief').status_code in (302, 401), 'encart: connexion obligatoire')
+
+# ── 25nonies. Mode expert (modèles OpenAI récents) et secours Groq ──
+def openai_env(model='gpt-6.1-terra', groq=''):
+    return patch.dict(os.environ, {'OPENAI_API_KEY': 'sk-test', 'OPENAI_MODEL': model, 'GROQ_API_KEY': groq})
+with openai_env():
+    r, sent = ask('bonjour', lambda: _Resp('{"reply":"Bonjour !"}'))
+    pay = sent[0]['payload']
+    check(r.status_code == 200 and 'temperature' not in pay and 'max_tokens' not in pay and pay['max_completion_tokens'] == 5500 and pay['reasoning_effort'] == 'medium', 'expert: réglages GPT-6 corrects')
+    check('MODE EXPERT' in pay['messages'][0]['content'], 'expert: consignes avancées')
+    many = [lambda: _Resp('{"tool":"list_categories","params":{}}')] * 9 + [lambda: _Resp('{"reply":"Voici les catégories."}')]
+    r, sent = ask('liste les catégories', *many)
+    check(len(sent) == 10 and r.get_json()['reply'] == 'Voici les catégories.', 'expert: plus de 6 étapes possibles')
+    r, sent = ask('bonjour', lambda: http_error(400, json.dumps({'error': {'message': "Unsupported value: 'reasoning_effort'"}})), lambda: _Resp('{"reply":"Bonjour !"}'))
+    check(r.status_code == 200 and sent[1]['payload']['reasoning_effort'] == 'low', 'expert: niveau de réflexion refusé -> niveau bas')
+    r, sent = ask('bonjour', lambda: http_error(500))
+    check(r.status_code == 502 and len(sent) == 1, 'sans clé Groq: pas de secours')
+with openai_env('gpt-4o-mini'):
+    r, sent = ask('bonjour', lambda: _Resp('{"reply":"Bonjour !"}')); pay = sent[0]['payload']
+    check('temperature' in pay and 'max_tokens' in pay and 'reasoning_effort' not in pay and 'MODE EXPERT' not in pay['messages'][0]['content'], 'gpt-4o-mini: comportement inchangé')
+with openai_env(groq='gsk-test'):
+    r, sent = ask('liste les catégories', lambda: http_error(503), lambda: _Resp('{"tool":"list_categories","params":{}}'), lambda: _Resp('{"reply":"Voici."}'))
+    check(r.status_code == 200 and [x['payload']['model'] for x in sent] == ['gpt-6.1-terra', 'openai/gpt-oss-120b', 'openai/gpt-oss-120b'], 'panne OpenAI: Groq prend le relais jusqu’à la fin')
+    check('max_tokens' in sent[1]['payload'] and sent[1]['payload']['reasoning_effort'] == 'low', 'secours: réglages Groq')
+    r, sent = ask('bonjour', lambda: http_error(401))
+    check(r.status_code == 502 and len(sent) == 1 and 'Clé API' in r.get_json()['error'], 'clé OpenAI invalide: signalée, pas masquée')
+r, sent = ask('bonjour', lambda: _Resp('{"reply":"Bonjour !"}'))
+check('MODE EXPERT' not in sent[0]['payload']['messages'][0]['content'] and sent[0]['payload']['max_tokens'] == 1500, 'Groq seul: comportement inchangé')
 
 # ── 26. Route de diagnostic ──
 def health(c, *outcomes, reset=True):

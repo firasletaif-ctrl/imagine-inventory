@@ -83,6 +83,18 @@
     .ag-send:hover { background: var(--blue); }
     .ag-send:disabled { background: var(--gray-300); cursor: not-allowed; }
     .ag-hint { font-size: .7rem; color: var(--gray-400); text-align: center; }
+    .ag-table { overflow-x: auto; margin: .35rem 0; }
+    .ag-table table { border-collapse: collapse; font-size: .82rem; }
+    .ag-table th, .ag-table td { border: 1px solid var(--gray-200); padding: .3rem .55rem; text-align: left; }
+    .ag-table th { background: var(--blue-pale); color: var(--blue-deep); }
+    .ag-brief { background: var(--white); border: 1px solid var(--gray-200); border-radius: 14px; padding: .6rem .9rem; font-size: .84rem; }
+    .ag-brief summary { cursor: pointer; font-weight: 700; color: var(--blue-deep); }
+    .ag-brief-list { max-height: 24vh; overflow-y: auto; margin-top: .4rem; }
+    .ag-brief-row { display: flex; gap: .6rem; align-items: center; justify-content: space-between; padding: .35rem 0; border-top: 1px solid var(--gray-100); }
+    .ag-brief-row.urgent span { color: var(--red-dark); font-weight: 600; }
+    .ag-brief-row .ag-chip { flex: none; }
+    .ag-mic { width: 40px; height: 40px; border: none; border-radius: 12px; flex: none; cursor: pointer; background: var(--gray-100); color: var(--blue-deep); }
+    .ag-mic.on { background: var(--red-pale); color: var(--red-dark); }
     @media (max-width: 640px) {
         .ag-wrap { height: min(76vh, 720px); min-height: 400px; }
         .ag-msg { max-width: 88%; font-size: .87rem; }
@@ -112,9 +124,13 @@
         </div>
     </header>
 
+    <details class="ag-brief" id="agBrief" hidden><summary id="agBriefTitle"></summary><div class="ag-brief-list" id="agBriefList"></div></details>
+
     <div class="ag-msgs" id="agMsgs" aria-live="polite"></div>
 
     <div class="ag-chips" id="agChips">
+        <button type="button" class="ag-chip" data-q="Quelles sont les priorités et les risques du dépôt sur les 14 prochains jours ?">🎯 Mes priorités</button>
+        <button type="button" class="ag-chip" data-q="D'après l'utilisation réelle, quel matériel faudrait-il acheter en priorité ?">🛒 Que faut-il acheter ?</button>
         <button type="button" class="ag-chip" data-q="Qu'est-ce qui est disponible cette semaine ?">📦 Disponible cette semaine</button>
         <button type="button" class="ag-chip" data-q="Liste les prochains événements du planning">📅 Prochains événements</button>
         <button type="button" class="ag-chip" data-q="Combien de matériel est en réparation ?">🔧 En réparation</button>
@@ -126,6 +142,7 @@
 
     <form class="ag-composer" id="agForm" autocomplete="off">
         <textarea id="agInput" rows="1" placeholder="Pose une question ou demande une action… (Entrée pour envoyer)"></textarea>
+        <button type="button" class="ag-mic" id="agMic" aria-label="Dicter un message" title="Dicter un message" hidden><span class="ui-icon" aria-hidden="true">mic</span></button>
         <button type="submit" class="ag-send" id="agSend" aria-label="Envoyer">↑</button>
     </form>
     <div class="ag-hint">Les questions peuvent transmettre des informations de l'inventaire (y compris détails d'événements et clients) au fournisseur d'IA configuré. L'assistant utilise les données réelles du dépôt — vérifie toujours les dates et quantités avant de valider une action.</div>
@@ -157,7 +174,15 @@
     }
     function md(s) {
         var lines = esc(s).split('\n'), out = [], listTag = '';
+        function cells(row) { return row.trim().replace(/^\||\|$/g, '').split('|').map(function (c) { return inlineMd(c.trim()); }); }
         for (var i = 0; i < lines.length; i++) {
+            // Tableau markdown : ligne d'en-tête suivie d'une ligne |---|---|
+            if (/^\s*\|.*\|\s*$/.test(lines[i]) && /^\s*\|[\s:|-]*-[\s:|-]*\|\s*$/.test(lines[i + 1] || '')) {
+                if (listTag) { out.push('</' + listTag + '>'); listTag = ''; }
+                var html = '<div class="ag-table"><table><tr><th>' + cells(lines[i]).join('</th><th>') + '</th></tr>';
+                for (i += 2; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) html += '<tr><td>' + cells(lines[i]).join('</td><td>') + '</td></tr>';
+                out.push(html + '</table></div>'); i--; continue;
+            }
             var l = lines[i], bullet = l.match(/^\s*[-*]\s+(.*)$/), numbered = l.match(/^\s*\d+\.\s+(.*)$/);
             var tag = numbered ? 'ol' : (bullet ? 'ul' : ''), m = numbered || bullet;
             if (m) {
@@ -208,7 +233,7 @@
                 var r = await fetch('/api/ai/agent/confirm', {method:'POST', headers:{'Content-Type':'application/json','X-CSRFToken':csrfToken}, body:JSON.stringify({token:action.token})});
                 var ct = r.headers.get('content-type') || ''; var d = ct.includes('application/json') ? await r.json() : {};
                 if (!r.ok) throw new Error(d.error || (r.status === 401 ? 'Session expirée. Reconnectez-vous.' : 'Confirmation impossible.'));
-                box.remove(); addSteps(d.steps); addMsg('bot', d.reply || 'Action exécutée.');
+                box.remove(); addSteps(d.steps); addMsg('bot', d.reply || 'Action exécutée.'); loadBrief();
                 if (d.next) send('Suite : ' + d.next);  // chaque étape garde sa propre confirmation
             } catch(e) { yes.disabled = false; addMsg('err', e.message || 'Erreur de confirmation.'); }
         };
@@ -327,7 +352,47 @@
         if (b) send(b.dataset.q);
     });
 
+    async function loadBrief() {
+        try {
+            var r = await fetch('/api/ai/agent/brief', { headers: { 'Accept': 'application/json' } });
+            if (!r.ok) return;
+            var d = await r.json(), box = document.getElementById('agBrief'), list = document.getElementById('agBriefList');
+            box.hidden = !d.total; list.innerHTML = '';
+            if (!d.total) return;
+            document.getElementById('agBriefTitle').textContent = d.total + ' point' + (d.total > 1 ? 's' : '') + ' à surveiller (14 jours)';
+            d.alertes.forEach(function (a) {
+                var row = document.createElement('div'); row.className = 'ag-brief-row ' + a.niveau;
+                var text = document.createElement('span'); text.textContent = (a.niveau === 'urgent' ? 'Urgent — ' : '') + a.texte;
+                var btn = document.createElement('button'); btn.type = 'button'; btn.className = 'ag-chip'; btn.textContent = 'Traiter';
+                btn.onclick = function () { box.open = false; send(a.question); };
+                row.appendChild(text); row.appendChild(btn); list.appendChild(row);
+            });
+        } catch (_) {}  // encart facultatif : le chat reste utilisable
+    }
+
+    // Dictée : proposée seulement si le navigateur la prend en charge. Le texte est relu avant l'envoi.
+    var Speech = window.SpeechRecognition || window.webkitSpeechRecognition, mic = document.getElementById('agMic');
+    if (Speech) {
+        var rec = new Speech(), listening = false, before = '';
+        rec.lang = 'fr-FR'; rec.interimResults = true;
+        mic.hidden = false;
+        rec.onresult = function (e) {
+            var said = Array.from(e.results).map(function (r) { return r[0].transcript; }).join('');
+            input.value = (before ? before + ' ' : '') + said; autoGrow();
+        };
+        rec.onend = function () { listening = false; mic.classList.remove('on'); input.focus(); };
+        rec.onerror = function (e) {
+            if (e.error === 'not-allowed') addMsg('err', 'Micro refusé : autorisez-le dans les réglages du navigateur.');
+            else if (e.error !== 'aborted' && e.error !== 'no-speech') addMsg('err', 'La dictée est indisponible pour le moment.');
+        };
+        mic.addEventListener('click', function () {
+            if (listening) { rec.stop(); return; }
+            before = input.value.trim(); listening = true; mic.classList.add('on'); rec.start();
+        });
+    }
+
     renderAll();
+    loadBrief();
     if (pendingAction && pendingAction.token) addConfirmation(pendingAction);
     input.focus();
 })();
