@@ -2550,7 +2550,19 @@ def edit_event(evid):
 @permission_required_any('schedule_edit', 'manage_schedule')
 def delete_event(evid):
     evt = db.session.get(Event, evid)
-    if evt: db.session.delete(evt); db.session.commit(); log_action('delete_event', f'Evenement "{evt.title}" supprime'); flash(f'Evenement "{evt.title}" supprime.','info')
+    if not evt:
+        flash('Evenement introuvable ou deja supprime.', 'error')
+        return redirect(url_for('schedule'))
+    title = evt.title
+    # PostgreSQL refuse la suppression tant qu'un emprunt ou un rappel pointe vers l'evenement.
+    # Les emprunts sont conserves (materiel peut-etre encore sorti) : seul le lien est retire.
+    kept = Borrow.query.filter_by(event_id=evid).filter(Borrow.status.in_(['active', 'late'])).count()
+    Borrow.query.filter_by(event_id=evid).update({Borrow.event_id: None}, synchronize_session=False)
+    EventReminder.query.filter_by(event_id=evid).delete(synchronize_session=False)
+    db.session.delete(evt)
+    db.session.commit()
+    log_action('delete_event', f'Evenement "{title}" supprime')
+    flash(f'Evenement "{title}" supprime.' + (f' {kept} emprunt(s) en cours conserve(s) : pensez au retour du materiel.' if kept else ''), 'info')
     return redirect(url_for('schedule'))
 
 
